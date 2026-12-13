@@ -110,6 +110,30 @@ class TestRankHotEncoder(TestCase):
         inv_tf = enc.inverse_transform(t_f)
         th.verify_inverse_transform(X, inv_tf)
 
+    def test_inverse_transform_arraylike(self):
+        """Inverse transform accepts the ndarray produced by ``return_df=False``."""
+        df = pd.DataFrame(
+            {'a': ['x', 'y', 'z', 'x'], 'b': ['p', 'q', 'p', 'r'], 'keep': [1, 2, 3, 4]}
+        )
+        enc = encoders.RankHotEncoder(cols=['a', 'b'], return_df=False)
+        encoded = enc.fit_transform(df)
+        self.assertIsInstance(encoded, np.ndarray)
+        restored = enc.inverse_transform(encoded)
+        self.assertIsInstance(restored, np.ndarray)
+        np.testing.assert_array_equal(restored, df.to_numpy())
+        restored_list = enc.inverse_transform(encoded.tolist())
+        self.assertIsInstance(restored_list, np.ndarray)
+        np.testing.assert_array_equal(restored_list, df.to_numpy())
+
+    def test_inverse_transform_cols_not_in_frame_order(self):
+        """Inverse transform restores every column when cols differ from the frame order."""
+        df = pd.DataFrame(
+            {'a': ['x', 'y', 'z', 'x'], 'b': ['p', 'q', 'p', 'r'], 'keep': [1, 2, 3, 4]}
+        )
+        enc = encoders.RankHotEncoder(cols=['b', 'a'])
+        restored = enc.inverse_transform(enc.fit_transform(df))
+        pd.testing.assert_frame_equal(restored, df)
+
     def test_order(self):
         """Test that the mapping is independent of the order of the input data.
 
@@ -130,3 +154,86 @@ class TestRankHotEncoder(TestCase):
         for m1, m2 in zip(mapping_order_1, mapping_order_2, strict=False):
             self.assertEqual(m1['col'], m2['col'])
             pd.testing.assert_series_equal(m1['mapping'], m2['mapping'])
+
+    def test_handle_missing_ignore(self):
+        """handle_missing='ignore' should zero-fill a missing value, adding no rank column."""
+        train = pd.DataFrame({'grade': ['A', 'B', 'C', np.nan]})
+
+        with_missing = encoders.RankHotEncoder(handle_missing='ignore').fit_transform(train)
+        without_missing = encoders.RankHotEncoder(handle_missing='ignore').fit_transform(
+            train.dropna()
+        )
+
+        self.assertListEqual(list(with_missing.columns), list(without_missing.columns))
+        self.assertTrue((with_missing.iloc[3] == 0).all())
+
+    def test_handle_missing_ignore_inverse_transform(self):
+        """A missing value zero-filled by 'ignore' round-trips through inverse_transform."""
+        train = pd.DataFrame({'grade': ['A', 'B', 'C', np.nan]})
+        enc = encoders.RankHotEncoder(handle_missing='ignore')
+        encoded = enc.fit_transform(train)
+        decoded = enc.inverse_transform(encoded)
+
+        self.assertTrue(pd.isna(decoded['grade'].iloc[3]))
+        pd.testing.assert_series_equal(
+            decoded['grade'].iloc[:3], train['grade'].iloc[:3], check_dtype=False
+        )
+
+    def test_handle_missing_value_still_gets_own_column(self):
+        """handle_missing='value' (default) still gives a fit-time missing its own category."""
+        train = pd.DataFrame({'grade': ['A', 'B', 'C', np.nan]})
+
+        with_missing = encoders.RankHotEncoder(handle_missing='value').fit_transform(train)
+        without_missing = encoders.RankHotEncoder(handle_missing='value').fit_transform(
+            train.dropna()
+        )
+
+        self.assertEqual(len(with_missing.columns), len(without_missing.columns) + 1)
+
+
+class TestRankHotHardening(TestCase):
+    """Hardening tests for RankHotEncoder mutation survivors."""
+
+    def test_inverse_round_trip_preserves_values_and_input(self):
+        """Inverse rank-hot output restores the original frame, input untouched.
+
+        Mutants category_encoders/rankhot.py::_create_dataframe mutmut_3/5/6
+        (dropping the encoded data or its column names) corrupt the restored
+        frame, and the input frame must stay unmodified.
+        """
+        df = pd.DataFrame({'x': ['a', 'b', 'c', 'a'], 'keep': [1, 2, 3, 4]})
+        enc = encoders.RankHotEncoder()
+        enc.fit(df)
+        encoded = enc.transform(df)
+        snapshot = encoded.copy(deep=True)
+        restored = enc.inverse_transform(encoded)
+        pd.testing.assert_frame_equal(restored, df)
+        pd.testing.assert_frame_equal(encoded, snapshot)
+
+    def test_unknown_rank_row_decodes_to_nan(self):
+        """An all-zero rank block decodes to NaN, not zero and not None.
+
+        Mutants category_encoders/rankhot.py::inverse_transform mutmut_50
+        (any(x == 0) -> any(x != 0)) and mutmut_52 (np.nan -> None) break the
+        unknown-value decoding: a NaN fails an equality check with itself,
+        while 0 and None do not.
+        """
+        df = pd.DataFrame({'x': ['a', 'b', 'c', 'a']})
+        enc = encoders.RankHotEncoder()
+        enc.fit(df)
+        encoded = enc.transform(df)
+        block_cols = [c for c in encoded.columns if c.startswith('x_')]
+        unknown = encoded.iloc[[0]].copy()
+        unknown[block_cols] = 0
+        restored = enc.inverse_transform(unknown)
+        self.assertNotEqual(restored['x'].iloc[0], restored['x'].iloc[0])
+
+    def test_transform_empty_frame(self):
+        """Transforming a frame with no rows returns an empty frame with the encoded columns."""
+        df = pd.DataFrame({'x': ['a', 'b', 'c', 'a'], 'y': ['p', 'q', 'p', 'q']})
+        enc = encoders.RankHotEncoder(cols=['x', 'y'])
+        enc.fit(df)
+        expected_columns = enc.transform(df).columns
+        encoded = enc.transform(df.iloc[:0])
+        self.assertEqual(len(encoded), 0)
+        self.assertListEqual(list(encoded.columns), list(expected_columns))

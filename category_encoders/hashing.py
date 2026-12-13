@@ -5,6 +5,7 @@ import math
 import multiprocessing
 import platform
 from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 
 import numpy as np
 import pandas as pd
@@ -69,6 +70,23 @@ class HashingEncoder( util.UnsupervisedTransformerMixin,util.BaseEncoder):
         for more details and tradeoffs. Defaults to "fork" on linux/macos as it
         is the fastest option and to "spawn" on windows as it is the only one
         available
+
+    min_group_size: int or float, optional
+        minimum group size needed for a category to be encoded as its own
+        group; smaller categories are lumped into a single "leftovers" group
+        before fitting. An int is an absolute group size, a float is a
+        fraction of the number of rows. Default None, which disables lumping.
+    min_group_name: str, optional
+        name of the leftovers group created by `min_group_size`. Default
+        None, in which case the names of the lumped categories are joined
+        alphabetically with a `_` delimiter. The generated name is suffixed
+        with `#` as needed to keep it distinct from retained categories. An
+        explicit name that matches a retained category raises `ValueError`.
+    combine_min_nan_groups: bool or 'force', optional
+        whether the missing-values group is folded into the leftovers group
+        created by `min_group_size`. True folds it in when it is itself below
+        the threshold (the default), 'force' always folds it in, and False
+        never does. 'force' requires `handle_missing` != 'return_nan'.
 
     Example
     -------
@@ -137,6 +155,9 @@ class HashingEncoder( util.UnsupervisedTransformerMixin,util.BaseEncoder):
         return_df=True,
         hash_method='md5',
         process_creation_method='fork',
+        min_group_size: int | float | None = None,
+        min_group_name: str | None = None,
+        combine_min_nan_groups: bool | str | None = None,
     ):
         super().__init__(
             verbose=verbose,
@@ -145,6 +166,9 @@ class HashingEncoder( util.UnsupervisedTransformerMixin,util.BaseEncoder):
             return_df=return_df,
             handle_unknown='does not apply',
             handle_missing='does not apply',
+            min_group_size=min_group_size,
+            min_group_name=min_group_name,
+            combine_min_nan_groups=combine_min_nan_groups,
         )
 
         if max_process not in range(1, 128):
@@ -191,9 +215,8 @@ class HashingEncoder( util.UnsupervisedTransformerMixin,util.BaseEncoder):
         # first check the type
         X = util.convert_input(X)
 
-        # then make sure that it is the right size
-        if X.shape[1] != self._dim:
-            raise ValueError(f'Unexpected input dimension {X.shape[1]}, expected {self._dim}')
+        # the shared validation in _check_transform_inputs (including the DataFrame
+        # superset rule, GH #367) has already run in transform()
 
         if not list(self.cols):
             return X
@@ -226,7 +249,7 @@ class HashingEncoder( util.UnsupervisedTransformerMixin,util.BaseEncoder):
             Hashed data.
         """
         # Calling getattr outside the loop saves some time in the loop
-        hasher_constructor = getattr(hashlib, hash_method)
+        hasher_constructor = getattr(hashlib, hash_method, partial(hashlib.new, hash_method))
         # Same when the call to getattr is implicit
         int_from_bytes = int.from_bytes
         result = np.zeros((np_df.shape[0], N), dtype='int')

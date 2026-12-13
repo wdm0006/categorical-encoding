@@ -1,18 +1,32 @@
 """Tests for the utils module."""
 from unittest import TestCase  # or `from unittest import ...` if on Python 3.4+
 
+import category_encoders as encoders
 import numpy as np
 import pandas as pd
 import pytest
 from category_encoders.utils import (
+    UNKNOWN_CATEGORY_MESSAGE,
+    UNKNOWN_SENTINEL,
     BaseEncoder,
+    append_sentinel_row,
+    append_unknown_sentinel,
+    build_min_group_map,
     convert_input_vector,
     convert_inputs,
+    fit_category_target_map,
+    flatten_reverse_dict,
     get_categorical_cols,
+    get_generated_cols,
+    get_unique_column_name,
+    get_unknown_categories_mask,
+    normalize_missing,
+    raise_if_unknown_categories,
 )
 from packaging.version import Version
 from sklearn import __version__ as skl_version
 from sklearn.base import BaseEstimator, TransformerMixin
+from sklearn.exceptions import NotFittedError
 
 
 class TestUtils(TestCase):
@@ -146,6 +160,10 @@ class TestUtils(TestCase):
         self.assertEqual(get_categorical_cols(df.astype('category')), ['col'])
         self.assertEqual(get_categorical_cols(df.astype('string')), ['col'])
 
+        numeric_only = pd.DataFrame({'col': [1, 2]})
+        with self.assertWarns(UserWarning):
+            self.assertEqual(get_categorical_cols(numeric_only), [])
+
 
 class TestBaseEncoder(TestCase):
     """Tests for the BaseEncoder class."""
@@ -214,3 +232,328 @@ class TestBaseEncoder(TestCase):
             ct.set_output(transform='pandas')
             ct_out = ct.fit_transform(X, y)
             self.assertIsInstance(ct_out, pd.DataFrame)
+
+
+class TestNdarrayTransform(TestCase):
+    """Arraylike input at transform: positional name re-attachment and strictness."""
+
+    def test_transform_ndarray_before_fit_raises_not_fitted(self):
+        """An unfitted encoder raises NotFittedError for arraylike input."""
+        with self.assertRaises(NotFittedError):
+            encoders.OrdinalEncoder().transform(np.array([['a'], ['b']]))
+
+    def test_transform_ndarray_wrong_width_raises(self):
+        """Arraylike width stays strict: a mismatched ndarray raises the dimension error."""
+        df = pd.DataFrame({'str_col': ['a', 'b', 'c']})
+        enc = encoders.OrdinalEncoder().fit(df)
+        with self.assertRaisesRegex(ValueError, 'Unexpected input dimension'):
+            enc.transform(np.array([['a', 'b'], ['b', 'c']]))
+
+    def test_transform_ndarray_name_stable_when_fitted_on_ndarray(self):
+        """An encoder fitted on an ndarray re-attaches its positional integer names."""
+        X = np.array([['a', 1.0], ['b', 2.0], ['c', 3.0], ['a', 4.0]])
+        enc = encoders.OrdinalEncoder()
+        enc.fit(X)
+        self.assertEqual(enc.feature_names_in_, [0, 1])
+        out_first = enc.transform(X)
+        out_second = enc.transform(X.copy())
+        np.testing.assert_array_equal(out_first.to_numpy(), out_second.to_numpy())
+
+    def test_transform_superset_dataframe_passes_extra_columns_through(self):
+        """Extra DataFrame columns pass through next to the encoded ones (GH #355, GH #367)."""
+        df = pd.DataFrame({'str_col': ['a', 'b', 'c', 'a'], 'num_col': [1.0, 2.0, 3.0, 4.0]})
+        wide = df.copy()
+        wide['extra'] = ['p', 'q', 'r', 's']
+        enc = encoders.OrdinalEncoder()
+        expected = enc.fit(df).transform(df)
+        out = enc.transform(wide)
+        self.assertIn('extra', out.columns)
+        np.testing.assert_array_equal(out['str_col'].to_numpy(), expected['str_col'].to_numpy())
+        np.testing.assert_array_equal(out['num_col'].to_numpy(), wide['num_col'].to_numpy())
+
+    def test_transform_missing_encoded_column_raises_clear_error(self):
+        """A frame without the encoded columns raises an error naming them."""
+        df = pd.DataFrame({'str_col': ['a', 'b', 'c', 'a'], 'num_col': [1.0, 2.0, 3.0, 4.0]})
+        enc = encoders.OrdinalEncoder(cols=['str_col']).fit(df)
+        renamed = df.rename(columns={'str_col': 'other'})
+        with self.assertRaisesRegex(ValueError, 'str_col'):
+            enc.transform(renamed)
+
+    def test_fit_ndarray_with_named_cols_error_lists_remediation(self):
+        """Fitting an ndarray with named cols explains that names cannot be recovered."""
+        X = np.array([['a', 1.0], ['b', 2.0], ['c', 3.0]])
+        enc = encoders.OrdinalEncoder(cols=['str_col'])
+        with self.assertRaisesRegex(ValueError, 'set_output'):
+            enc.fit(X)
+
+
+class TestUtilsMutationHardening(TestCase):
+    """Targeted tests for survivors of the mutation-testing campaign in utils."""
+
+    def test_flatten_reverse_dict_inverts_nested_mapping(self):
+        """flatten_reverse_dict inverts {outer: {inner: value}} into {value: (outer, inner)}."""
+        nested = {'a': {'b': 1, 'c': 2}}
+        self.assertEqual({1: ('a', 'b'), 2: ('a', 'c')}, flatten_reverse_dict(nested))
+
+    def test_get_categorical_cols_selects_string_dtyped_columns(self):
+        """get_categorical_cols selects object/category/string-dtyped columns only."""
+        df = pd.DataFrame(
+            {
+                'text': ['a', 'b'],
+                'category': pd.Series(['a', 'b'], dtype='category'),
+                'string': pd.Series(['a', 'b'], dtype='string'),
+                'number': [1.0, 2.0],
+            }
+        )
+        self.assertEqual(['text', 'category', 'string'], get_categorical_cols(df))
+
+    def test_build_min_group_map_does_not_lump_when_group_sizes_sum_to_zero(self):
+        """A group_sizes series summing to zero must not lump anything."""
+        sizes = pd.Series([0, 0, 5], index=['a', 'b', 'c'])
+        kept, lumped = build_min_group_map(sizes, 1, None, None)
+        self.assertEqual({'a': 0, 'b': 0, 'c': 5}, kept.to_dict())
+        self.assertEqual({}, lumped)
+
+    def test_get_unique_column_name_appends_suffix_and_reserves(self):
+        """Collisions get '#' appended until free, and the result is reserved."""
+        used_names = {'a', 'a#'}
+        self.assertEqual('a##', get_unique_column_name('a', used_names))
+        self.assertIn('a##', used_names)
+
+    def test_get_unique_column_name_reserved_names_are_avoided_not_mutated(self):
+        """Reserved names are avoided but the helper does not add the result to them."""
+        used_names: set[str] = set()
+        reserved = {'a', 'a#'}
+        self.assertEqual('a##', get_unique_column_name('a', used_names, reserved=reserved))
+        self.assertEqual({'a##'}, used_names)
+        self.assertEqual({'a', 'a#'}, reserved)
+
+    def test_get_unique_column_name_strict_mode_raises_on_collision(self):
+        """Strict mode raises instead of appending '#'."""
+        with self.assertRaisesRegex(ValueError, 'already in use'):
+            get_unique_column_name('a', {'a'}, strict=True)
+
+    def test_build_min_group_map_auto_name_suffixes_away_from_retained_groups(self):
+        """An auto-generated leftovers name gets '#' until it misses retained groups."""
+        sizes = pd.Series([1, 1, 5, 5], index=['a_b', 'a_b#', 'a_b_a_b#', 'c'])
+        kept, lumped = build_min_group_map(sizes, 3, None, None)
+        self.assertEqual('a_b_a_b##', lumped['a_b'])
+        self.assertEqual('a_b_a_b##', lumped['a_b#'])
+        self.assertEqual({'a_b_a_b##': 2, 'a_b_a_b#': 5, 'c': 5}, kept.to_dict())
+
+    def test_build_min_group_map_explicit_name_matching_retained_group_raises(self):
+        """An explicit leftovers name colliding with a retained group raises."""
+        sizes = pd.Series([1, 1, 5, 5], index=['x', 'y', 'A_B', 'c'])
+        with self.assertRaisesRegex(ValueError, r"min_group_name='A_B'.*retained"):
+            build_min_group_map(sizes, 3, 'A_B', None)
+
+    def test_get_generated_cols_returns_encoded_and_to_transform_columns(self):
+        """get_generated_cols unions encoded and to-transform columns."""
+        X_original = pd.DataFrame({'a': [1, 2], 'b': [3, 4]})
+        X_transformed = pd.DataFrame({'a': [1, 2], 'a_enc': [1, 2]})
+        self.assertEqual(['a', 'a_enc'], get_generated_cols(X_original, X_transformed, ['a']))
+        identical = pd.DataFrame({'a': [1, 2], 'b': [3, 4]})
+        self.assertEqual([], get_generated_cols(X_original, identical, []))
+
+    def test_composite_cols_validation_rejects_malformed_groups(self):
+        """_validate_composite_cols rejects single-member, non-tuple, and unknown members."""
+        X = pd.DataFrame({'a': ['x', 'y'], 'b': [1, 2]})
+        y = pd.Series([0, 1])
+        for bad_spec in [(('a',),), (['a', 'b'],), (('a', 'nope'),)]:
+            with self.subTest(bad_spec=bad_spec):
+                encoder = encoders.TargetEncoder(composite_cols=bad_spec)
+                with self.assertRaises(ValueError):
+                    encoder.fit(X, y)
+
+    def test_composite_cols_accepts_two_distinct_groups(self):
+        """Two distinct composite groups fit; a join collision is rejected.
+
+        Kills the _validate_composite_cols length/membership/duplicate-name mutants
+        (mutmut_8/-9/-19/-22/-28): valid two-group specs must fit, and two groups whose
+        joined names collide must raise ValueError.
+        """
+        X = pd.DataFrame(
+            {
+                'p': ['x', 'y', 'z'],
+                'q': ['1', '2', '3'],
+                'r': ['u', 'v', 'w'],
+                's': ['a', 'b', 'c'],
+            }
+        )
+        y = pd.Series([1, 0, 1])
+        encoder = encoders.TargetEncoder(composite_cols=[('p', 'q'), ('r', 's')])
+        encoder.fit(X, y)
+        self.assertIn('p|q', encoder.mapping)
+        self.assertIn('r|s', encoder.mapping)
+
+        X_piped = pd.DataFrame(
+            {
+                'p': ['x', 'y', 'z'],
+                'q': ['1', '2', '3'],
+                'r': ['u', 'v', 'w'],
+                'p|q': ['a', 'b', 'c'],
+                'q|r': ['d', 'e', 'f'],
+            }
+        )
+        collision = encoders.TargetEncoder(composite_cols=[('p|q', 'r'), ('p', 'q|r')])
+        with self.assertRaises(ValueError):
+            collision.fit(X_piped, y)
+
+    def test_transform_output_restores_fitted_dtypes_for_arraylike_input(self):
+        """Arraylike transform input must restore the fitted object/category dtypes.
+
+        Only object and category columns carry encoding semantics an ndarray loses
+        (GH #406); kills _restore_fitted_dtypes mutmut_3/-4 (the dtype gate).
+        """
+        X = pd.DataFrame(
+            {
+                'str_col': ['a', 'b', 'c'],
+                'cat_col': pd.Series(['x', 'y', 'z'], dtype='category'),
+            }
+        )
+        encoder = encoders.OrdinalEncoder(cols=['str_col'])
+        encoder.fit(X)
+        out = encoder.transform(X.to_numpy())
+        self.assertEqual('int64', str(out['str_col'].dtype))
+        self.assertEqual('category', str(out['cat_col'].dtype))
+
+    def test_get_feature_names_in_requires_and_reflects_fit(self):
+        """get_feature_names_in raises NotFittedError before fit and reflects columns after."""
+        encoder = encoders.OrdinalEncoder(cols=['str_col'])
+        with self.assertRaises(NotFittedError):
+            encoder.get_feature_names_in()
+        X = pd.DataFrame({'str_col': ['a', 'b'], 'num': [1, 2]})
+        encoder.fit(X)
+        np.testing.assert_array_equal(
+            np.array(['str_col', 'num']), encoder.get_feature_names_in()
+        )
+
+
+class TestUnknownCategoryHelpers(TestCase):
+    """Tests for the shared unknown-category predicate and canonical error."""
+
+    def test_unknown_mask_flags_only_unseen_non_missing_values(self):
+        """Unseen labels are flagged; fitted labels and missing values are not."""
+        values = pd.Series(['a', 'b', None, np.nan, 'a', 'c'], index=[5, 3, 1, 0, 2, 4])
+        mask = get_unknown_categories_mask(values, pd.Index(['a', 'b']))
+        np.testing.assert_array_equal(mask.to_numpy(), [False, False, False, False, False, True])
+
+    def test_unknown_mask_preserves_exact_labels_across_dtypes(self):
+        """Labels that a numeric comparison would merge stay distinct (#572, #587)."""
+        values = pd.Series([1, '1', 2**53 + 2], dtype=object)
+        mask = get_unknown_categories_mask(values, pd.Index([1, 2**53 + 1]))
+        np.testing.assert_array_equal(mask.to_numpy(), [False, True, True])
+
+    def test_unknown_mask_on_ordinal_codes(self):
+        """The fitted ordinal codes are the known labels; the unknown sentinel is not."""
+        fitted_codes = np.array([1, 2, -2])  # two category codes plus the missing code
+        values = pd.Series([1.0, -1.0, -2.0, np.nan, 2.0])
+        mask = get_unknown_categories_mask(values, fitted_codes)
+        np.testing.assert_array_equal(mask.to_numpy(), [False, True, False, False, False])
+
+    def test_raise_if_unknown_categories_names_the_column(self):
+        """The canonical error names the first column holding an unseen label."""
+        X = pd.DataFrame({'a': ['x'], 'b': ['new']})
+        known = {'a': np.array(['x']), 'b': np.array(['y', 'z'])}
+        with pytest.raises(ValueError, match='Unexpected categories found in column b'):
+            raise_if_unknown_categories(X, ['a', 'b'], known_categories=known)
+
+    def test_canonical_message_formatting(self):
+        """The message template fills the column name and matches the ordinal wording."""
+        self.assertEqual(
+            UNKNOWN_CATEGORY_MESSAGE.format(column='col1'),
+            'Unexpected categories found in column col1',
+        )
+        self.assertNotIn(str(UNKNOWN_SENTINEL), UNKNOWN_CATEGORY_MESSAGE.format(column='col1'))
+
+
+class TestMissingRepresentationHelpers(TestCase):
+    """Tests for normalize_missing and the shared sentinel-append helpers."""
+
+    def test_normalize_missing_series_canonicalizes_missing_representations(self):
+        """None, pd.NA and NaN all become np.nan in an object column (#609)."""
+        values = pd.Series(['a', None, pd.NA, np.nan], dtype=object)
+        result = normalize_missing(values)
+        self.assertTrue(result.dtype == object)
+        self.assertEqual(result[0], 'a')
+        for entry in result[1:]:
+            self.assertTrue(pd.isna(entry))
+
+    def test_normalize_missing_series_leaves_non_object_dtypes_alone(self):
+        """A float or categorical column has no alternative missing representations."""
+        values = pd.Series([1.0, np.nan])
+        result = normalize_missing(values)
+        self.assertIs(result, values)
+
+    def test_normalize_missing_index_rewrites_missing_keys(self):
+        """The keys of a supplied mapping canonicalize to np.nan (ordinal at fit)."""
+        index = pd.Index(['a', None, np.nan], dtype=object)
+        result = normalize_missing(index)
+        self.assertTrue(result.isna().tolist() == [False, True, True])
+        self.assertEqual(result.tolist()[0], 'a')
+
+    def test_normalize_missing_index_untouched_without_missing(self):
+        """A missing-free index is returned unchanged, not rebuilt."""
+        index = pd.Index(['a', 'b'])
+        self.assertIs(normalize_missing(index), index)
+
+    def test_normalize_missing_index_object_fallback_keeps_nan_equal_keys_distinct(self):
+        """A default-dtype rebuild that would merge large integer keys falls back to object."""
+        # a float64 rebuild collapses both labels to 2**53 precision; object dtype must win
+        index = pd.Index([2**53 + 1, 2**53 + 2, np.nan], dtype=object)
+        result = normalize_missing(index)
+        self.assertEqual(len(result), 3)
+        self.assertTrue(result.is_unique)
+        self.assertEqual(result[0], 2**53 + 1)
+
+    def test_append_sentinel_row_series_preserves_exact_integer_labels(self):
+        """Enlarging an integer-indexed mapping with NaN keeps 2**53-precision labels."""
+        big = 2**53 + 1
+        data = pd.Series([10, 20], index=pd.Index([big, big + 1]))
+        result = append_sentinel_row(data, np.nan, -2)
+        self.assertEqual(result.index.dtype.kind, 'O')
+        self.assertEqual(list(result.index), [big, big + 1, np.nan])
+        self.assertEqual(result.loc[big], 10)
+        self.assertEqual(result.iloc[-1], -2)
+
+    def test_append_sentinel_row_series_loc_path_on_float_index(self):
+        """A float index already holds NaN; plain loc enlargement applies."""
+        data = pd.Series([1.0, 2.0], index=[1.5, 2.5])
+        result = append_sentinel_row(data, np.nan, -2)
+        self.assertEqual(result.index.dtype.kind, 'f')
+        self.assertEqual(len(result), 3)
+        self.assertEqual(result.loc[np.nan], -2)
+
+    def test_append_sentinel_row_dataframe_rebuilds_index_and_fills_row(self):
+        """The DataFrame variant appends the sentinel row without float promotion."""
+        big = 2**53 + 1
+        data = pd.DataFrame({'a': [1, 2], 'b': [3, 4]}, index=pd.Index([big, big + 1]))
+        result = append_sentinel_row(data, np.nan, 0)
+        self.assertEqual(result.index.dtype.kind, 'O')
+        self.assertEqual(list(result.index), [big, big + 1, np.nan])
+        self.assertEqual(result.iloc[-1].tolist(), [0, 0])
+
+    def test_append_sentinel_row_dataframe_loc_path_with_integer_key(self):
+        """An integer sentinel key on an integer index enlarges in place."""
+        data = pd.DataFrame({'a': [1]}, index=[5])
+        result = append_sentinel_row(data, -1, 0)
+        self.assertEqual(result.index.dtype.kind, 'i')
+        self.assertEqual(result.loc[-1, 'a'], 0)
+
+    def test_append_unknown_sentinel_appends_the_unknown_code(self):
+        """The label-array append yields the unknown sentinel as the last label."""
+        values = np.array([1, 2, 3])
+        result = append_unknown_sentinel(values)
+        self.assertEqual(result.tolist(), [1, 2, 3, -1])
+
+    def test_fit_category_target_map_indexes_categories_with_nan_last(self):
+        """The shared sum/count map collects missing rows under a trailing NaN key."""
+        series = pd.Series(['a', 'a', 'b', None])
+        y = pd.Series([1.0, 2.0, 3.0, 4.0])
+        result = fit_category_target_map(series, y)
+        self.assertEqual([str(key) for key in result.index], ['a', 'b', 'nan'])
+        self.assertEqual(result.loc['a', 'sum'], 3.0)
+        self.assertEqual(result.loc['a', 'count'], 2)
+        self.assertEqual(result.loc[result.index[-1], 'sum'], 4.0)
+        self.assertEqual(result.loc[result.index[-1], 'count'], 1)
+

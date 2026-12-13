@@ -4,6 +4,8 @@ import unittest
 import category_encoders as encoders
 import numpy as np
 import pandas as pd
+from sklearn.compose import ColumnTransformer
+from sklearn.exceptions import NotFittedError
 
 
 class TestQuantileEncoder(unittest.TestCase):
@@ -59,6 +61,55 @@ class TestQuantileEncoder(unittest.TestCase):
 
         pd.testing.assert_frame_equal(transformer_median.transform(new_df), new_medians)
 
+    def test_unique_column_collapses_to_prior(self):
+        """Test that a fully unique (id-like) column encodes every category to the prior.
+
+        With the default m=1.0, singleton levels used to blend their own target
+        quantile 50/50 with the prior, which made id-like columns predictive of
+        the label. See issue #327.
+        """
+        df = pd.DataFrame({'id': [f'row{i}' for i in range(6)]})
+        target = np.array([1, 0, 1, 0, 1, 0])
+
+        for quantile in [0.25, 0.5, 0.75]:
+            enc = encoders.QuantileEncoder(quantile=quantile)
+            result = enc.fit_transform(df, target)
+            np.testing.assert_allclose(
+                result['id'],
+                np.quantile(target, quantile),
+                err_msg=f'quantile={quantile}: a unique column must encode to the prior',
+            )
+            self.assertTrue(all(result.var() < 0.001))
+
+    def test_column_with_repeated_categories_is_not_collapsed(self):
+        """Test that the collapse changes outputs only for fully unique columns.
+
+        The fixture mixes repeated levels with a singleton ('d', target 7).
+        The column as a whole is not unique, so no level collapses to the
+        prior 3.0: 'a', 'b' and 'c' keep their smoothed statistics and the
+        singleton 'd' keeps its own smoothed value 5.0. See issue #327.
+        """
+        df = pd.DataFrame({'categories': ['a', 'b', 'c', 'a', 'b', 'c', 'a', 'd']})
+        target = np.array([1, 2, 0, 4, 5, 0, 6, 7])
+        expected_output = pd.DataFrame(
+            {'categories': [3.75, 10 / 3, 1.0, 3.75, 10 / 3, 1.0, 3.75, 5.0]}
+        )
+
+        pd.testing.assert_frame_equal(
+            encoders.QuantileEncoder(quantile=0.5).fit_transform(df, target),
+            expected_output,
+        )
+
+    def test_m_still_controls_shrinkage_after_collapse(self):
+        """Test that m keeps controlling shrinkage for non-unique columns.
+
+        A large m pulls every level of a repeated-category column close to
+        the prior (3.0 for this fixture).
+        """
+        result = encoders.QuantileEncoder(quantile=0.5, m=1000).fit_transform(self.df, self.target)
+
+        np.testing.assert_allclose(result['categories'], 3.0, atol=0.01)
+
 
 class TestSummaryEncoder(unittest.TestCase):
     """Tests for summary encoder."""
@@ -111,3 +162,111 @@ class TestSummaryEncoder(unittest.TestCase):
                 quantile_results[self.col].values,
                 summary_results[col_name].values,
             )
+
+    def test_set_output(self):
+        """SummaryEncoder supports set_output, also inside scikit-learn compositions."""
+        X = self.df.assign(num=np.arange(len(self.df), dtype=float))
+        X.index = X.index + 10
+
+        encoder = encoders.SummaryEncoder(cols=[self.col], return_df=False)
+        encoder.set_output(transform='pandas')
+        result = encoder.fit_transform(X, self.target)
+        self.assertIsInstance(result, pd.DataFrame)
+        self.assertListEqual(list(result.columns), list(encoder.get_feature_names_out()))
+        pd.testing.assert_index_equal(result.index, X.index)
+
+        encoder.set_output(transform='default')
+        self.assertIsInstance(encoder.transform(X), np.ndarray)
+
+        transformer = ColumnTransformer(
+            [('summary', encoders.SummaryEncoder(), [self.col])], remainder='passthrough'
+        ).set_output(transform='pandas')
+        result = transformer.fit_transform(X, self.target)
+        self.assertListEqual(
+            list(result.columns),
+            ['summary__categories_25', 'summary__categories_75', 'remainder__num'],
+        )
+
+    def test_transform_ndarray_matches_dataframe_after_dataframe_fit(self):
+        """Fit on a DataFrame, then transform(ndarray) equals transform(DataFrame) (GH #406)."""
+        X = pd.DataFrame(
+            {
+                'str_col': ['a', 'b', 'c', 'a', 'b', 'c'],
+                'cat_col': pd.Categorical(['x', 'y', 'x', 'z', 'y', 'z']),
+                'num_col': [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            }
+        )
+        y = pd.Series([1.0, 0.0, 1.0, 0.0, 1.0, 0.0])
+        queries = pd.DataFrame(
+            {
+                'str_col': ['a', 'new', None],
+                'cat_col': ['x', 'new', None],
+                'num_col': [1.0, 2.0, 3.0],
+            }
+        )
+        encoder = encoders.SummaryEncoder().fit(X, y)
+        for values in (X, queries):
+            pd.testing.assert_frame_equal(
+                encoder.transform(values.to_numpy()), encoder.transform(values), check_dtype=False
+            )
+
+    def test_transform_ndarray_with_wrong_width_raises(self):
+        """Arraylike input keeps the strict positional width check."""
+        encoder = encoders.SummaryEncoder().fit(self.df, self.target)
+        with self.assertRaisesRegex(ValueError, 'Unexpected input dimension'):
+            encoder.transform(np.zeros((2, 3)))
+
+
+class TestSummaryEncoderHardening(unittest.TestCase):
+    """Hardening tests for SummaryEncoder mutation survivors."""
+
+    def setUp(self):
+        """Shared six-row fixture with three categories and a float target."""
+        self.df = pd.DataFrame({'c': ['a', 'a', 'b', 'b', 'c', 'c']})
+        self.target = pd.Series([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+
+    def test_fit_transform_matches_fit_then_transform_with_target(self):
+        """fit_transform must pass the target through to transform.
+
+        Mutant in category_encoders/quantile_encoder.py::SummaryEncoder
+        fit_transform (transform(X, None)) drops y, silently producing
+        unsupervised output instead of the fit-then-transform result.
+        """
+        fit_transform_out = encoders.SummaryEncoder(quantiles=[0.25, 0.75]).fit_transform(
+            self.df, self.target
+        )
+        encoder = encoders.SummaryEncoder(quantiles=[0.25, 0.75])
+        encoder.fit(self.df, self.target)
+        transform_out = encoder.transform(self.df, self.target)
+        pd.testing.assert_frame_equal(fit_transform_out, transform_out)
+
+    def test_get_feature_names_in_requires_fit(self):
+        """get_feature_names_in before fit raises NotFittedError.
+
+        Mutant dropping the getattr default in get_feature_names_in turns
+        the documented NotFittedError into a bare AttributeError.
+        """
+        encoder = encoders.SummaryEncoder(quantiles=[0.25, 0.75])
+        with self.assertRaises(NotFittedError):
+            encoder.get_feature_names_in()
+
+    def test_feature_names_out_is_object_array(self):
+        """Feature names come back as an object-dtype numpy array.
+
+        Mutant np.array(out_feats, dtype=object) -> dtype=None returns a
+        '<U...' unicode array instead of object dtype.
+        """
+        encoder = encoders.SummaryEncoder(quantiles=[0.25, 0.75]).fit(self.df, self.target)
+        names = encoder.get_feature_names_out()
+        self.assertIsInstance(names, np.ndarray)
+        self.assertEqual(names.dtype, object)
+
+    def test_transform_before_fit_raises_notfittederror(self):
+        """Unfitted transform raises NotFittedError like the BaseEncoder contract.
+
+        SummaryEncoder raises NotFittedError (a ValueError subclass), so callers
+        catching the old bare ValueError keep working.
+        """
+        with self.assertRaises(NotFittedError):
+            encoders.SummaryEncoder(quantiles=[0.25, 0.75]).transform(self.df)
+

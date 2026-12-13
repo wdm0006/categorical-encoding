@@ -1,6 +1,5 @@
 """M-probability estimate."""
 
-import numpy as np
 from sklearn.utils.random import check_random_state
 
 import category_encoders.utils as util
@@ -31,12 +30,17 @@ class MEstimateEncoder( util.SupervisedTransformerMixin,util.BaseEncoder):
     return_df: bool
         boolean for whether to return a pandas DataFrame from transform
         (otherwise it will be a numpy array).
-    handle_missing: str
+    handle_missing: str, int, float or callable
         options are 'return_nan', 'error' and 'value', defaults to 'value',
-        which returns the prior probability.
-    handle_unknown: str
+        which returns the prior probability. A number is used as the encoded value
+        for missing values that were not seen at fit time, and a callable
+        fn(value, mapping) is evaluated once per column when the mapping is
+        finalized during fit.
+    handle_unknown: str, int, float or callable
         options are 'return_nan', 'error' and 'value', defaults to 'value',
-        which returns the prior probability.
+        which returns the prior probability. A number is used as the encoded value
+        for unseen categories, and a callable fn(value, mapping) is evaluated
+        once per column when the mapping is finalized during fit.
     randomized: bool,
         adds Gaussian regularization noise to the encoded values during fit
         to decrease overfitting. The noise is multiplicative — encoded values
@@ -46,7 +50,24 @@ class MEstimateEncoder( util.SupervisedTransformerMixin,util.BaseEncoder):
         standard deviation (spread or "width") of the normal distribution.
     m: float
         this is the "m" in the m-probability estimate. Higher value of m results into stronger
-        shrinking. M is non-negative.
+        shrinking. M must be finite and non-negative.
+
+    min_group_size: int or float, optional
+        minimum group size needed for a category to be encoded as its own
+        group; smaller categories are lumped into a single "leftovers" group
+        before fitting. An int is an absolute group size, a float is a
+        fraction of the number of rows. Default None, which disables lumping.
+    min_group_name: str, optional
+        name of the leftovers group created by `min_group_size`. Default
+        None, in which case the names of the lumped categories are joined
+        alphabetically with a `_` delimiter. The generated name is suffixed
+        with `#` as needed to keep it distinct from retained categories. An
+        explicit name that matches a retained category raises `ValueError`.
+    combine_min_nan_groups: bool or 'force', optional
+        whether the missing-values group is folded into the leftovers group
+        created by `min_group_size`. True folds it in when it is itself below
+        the threshold (the default), 'force' always folds it in, and False
+        never does. 'force' requires `handle_missing` != 'return_nan'.
 
     Example
     -------
@@ -113,6 +134,11 @@ class MEstimateEncoder( util.SupervisedTransformerMixin,util.BaseEncoder):
         randomized=False,
         sigma=0.05,
         m=1.0,
+        min_group_size: int | float | None = None,
+        min_group_name: str | None = None,
+        combine_min_nan_groups: bool | str | None = None,
+        composite_cols=None,
+        keep_components=False,
     ):
         super().__init__(
             verbose=verbose,
@@ -121,6 +147,11 @@ class MEstimateEncoder( util.SupervisedTransformerMixin,util.BaseEncoder):
             return_df=return_df,
             handle_unknown=handle_unknown,
             handle_missing=handle_missing,
+            min_group_size=min_group_size,
+            min_group_name=min_group_name,
+            combine_min_nan_groups=combine_min_nan_groups,
+            composite_cols=composite_cols,
+            keep_components=keep_components,
         )
         self.ordinal_encoder = None
         self.mapping = None
@@ -132,6 +163,9 @@ class MEstimateEncoder( util.SupervisedTransformerMixin,util.BaseEncoder):
         self.m = m
 
     def _fit(self, X, y, **kwargs):
+        util.validate_numeric_param(self.m, 'm')
+        util.validate_numeric_param(self.sigma, 'sigma')
+
         self.ordinal_encoder = OrdinalEncoder(
             verbose=self.verbose, cols=self.cols, handle_unknown='value', handle_missing='value'
         )
@@ -145,8 +179,13 @@ class MEstimateEncoder( util.SupervisedTransformerMixin,util.BaseEncoder):
         X = self.ordinal_encoder.transform(X)
 
         if self.handle_unknown == 'error':
-            if X[self.cols].isin([-1]).any().any():
-                raise ValueError('Unexpected categories found in dataframe')
+            util.raise_if_unknown_categories(
+                X,
+                self.cols,
+                known_categories={
+                    m['col']: m['mapping'].to_numpy() for m in self.ordinal_encoder.mapping
+                },
+            )
 
         # Loop over the columns and replace the nominal values with the numbers
         X = self._score(X, y)
@@ -180,15 +219,9 @@ class MEstimateEncoder( util.SupervisedTransformerMixin,util.BaseEncoder):
             if len(stats['count']) == self._count:
                 estimate[:] = prior
 
-            if self.handle_unknown == 'return_nan':
-                estimate.loc[-1] = np.nan
-            elif self.handle_unknown == 'value':
-                estimate.loc[-1] = prior
-
-            if self.handle_missing == 'return_nan':
-                estimate.loc[values.loc[np.nan]] = np.nan
-            elif self.handle_missing == 'value':
-                estimate.loc[-2] = prior
+            estimate = util.finalize_encoding_mapping(
+                estimate, values, self.handle_unknown, self.handle_missing, prior
+            )
 
             # Store the m-probability estimate for transform() function
             mapping[col] = estimate

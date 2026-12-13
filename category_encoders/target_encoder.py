@@ -39,12 +39,17 @@ class TargetEncoder( util.SupervisedTransformerMixin,util.BaseEncoder):
     return_df: bool
         boolean for whether to return a pandas DataFrame from transform
         (otherwise it will be a numpy array).
-    handle_missing: str
+    handle_missing: str, int, float or callable
         options are 'error', 'return_nan'  and 'value', defaults to 'value',
-        which returns the target mean.
-    handle_unknown: str
+        which returns the target mean. A number is used as the encoded value
+        for missing values that were not seen at fit time, and a callable
+        fn(value, mapping) is evaluated once per column when the mapping is
+        finalized during fit.
+    handle_unknown: str, int, float or callable
         options are 'error', 'return_nan' and 'value', defaults to 'value',
-        which returns the target mean.
+        which returns the target mean. A number is used as the encoded value
+        for unseen categories, and a callable fn(value, mapping) is evaluated
+        once per column when the mapping is finalized during fit.
     min_samples_leaf: int
         For regularization the weighted average between category mean and global mean is taken.
         The weight is an S-shaped curve between 0 and 1 with the number of samples for a category
@@ -67,6 +72,23 @@ class TargetEncoder( util.SupervisedTransformerMixin,util.BaseEncoder):
         where [colA, colB, ...] are given columns in cols list.
         1:N and 1:M define the hierarchy for each column where 1 is the highest hierarchy
         (top of the tree).  A single column or multiple can be used, as relevant.
+
+    min_group_size: int or float, optional
+        minimum group size needed for a category to be encoded as its own
+        group; smaller categories are lumped into a single "leftovers" group
+        before fitting. An int is an absolute group size, a float is a
+        fraction of the number of rows. Default None, which disables lumping.
+    min_group_name: str, optional
+        name of the leftovers group created by `min_group_size`. Default
+        None, in which case the names of the lumped categories are joined
+        alphabetically with a `_` delimiter. The generated name is suffixed
+        with `#` as needed to keep it distinct from retained categories. An
+        explicit name that matches a retained category raises `ValueError`.
+    combine_min_nan_groups: bool or 'force', optional
+        whether the missing-values group is folded into the leftovers group
+        created by `min_group_size`. True folds it in when it is itself below
+        the threshold (the default), 'force' always folds it in, and False
+        never does. 'force' requires `handle_missing` != 'return_nan'.
 
     Examples
     --------
@@ -150,6 +172,11 @@ class TargetEncoder( util.SupervisedTransformerMixin,util.BaseEncoder):
         min_samples_leaf: int = 20,
         smoothing: float = 10,
         hierarchy: dict = None,
+        min_group_size: int | float | None = None,
+        min_group_name: str | None = None,
+        combine_min_nan_groups: bool | str | None = None,
+        composite_cols: list[tuple[str, ...]] | None = None,
+        keep_components: bool = False,
     ) -> None:
         super().__init__(
             verbose=verbose,
@@ -158,6 +185,11 @@ class TargetEncoder( util.SupervisedTransformerMixin,util.BaseEncoder):
             return_df=return_df,
             handle_unknown=handle_unknown,
             handle_missing=handle_missing,
+            min_group_size=min_group_size,
+            min_group_name=min_group_name,
+            combine_min_nan_groups=combine_min_nan_groups,
+            composite_cols=composite_cols,
+            keep_components=keep_components,
         )
         self.min_samples_leaf = min_samples_leaf
         self.smoothing = smoothing
@@ -185,6 +217,7 @@ class TargetEncoder( util.SupervisedTransformerMixin,util.BaseEncoder):
         return min_tuple_size == max_tuple_size, min_tuple_size
 
     def _fit(self, X: util.X_type, y: util.y_type, **kwargs) -> None:
+        util.validate_numeric_param(self.smoothing, 'smoothing')
         inverted_hierarchy, self.hierarchy_depth = self._generate_inverted_hierarchy()
         if isinstance(inverted_hierarchy, dict):
             X_hier = pd.DataFrame()
@@ -263,24 +296,19 @@ class TargetEncoder( util.SupervisedTransformerMixin,util.BaseEncoder):
                             scalar_hier = (
                                 scalar * (1 - smoove_hier) + stats_hier['mean'] * smoove_hier
                             )
-                            scalar_hier_long = X[[col_hier_m1, col_hier]].drop_duplicates()
-                            scalar_hier_long.index = np.arange(1, scalar_hier_long.shape[0] + 1)
-                            scalar = scalar_hier_long[col_hier].map(scalar_hier.to_dict())
+                            # key the parent prior by child ordinal code (codes need not follow
+                            # row order); a child seen under several parents in a columnwise
+                            # hierarchy gets the mean prior over its rows
+                            scalar = X[col_hier].map(scalar_hier).groupby(X[col_hier_m1]).mean()
 
                 stats = y.groupby(X[col]).agg(['count', 'mean'])
                 smoove = self._weighting(stats['count'])
 
                 smoothing = scalar * (1 - smoove) + stats['mean'] * smoove
 
-                if self.handle_unknown == 'return_nan':
-                    smoothing.loc[-1] = np.nan
-                elif self.handle_unknown == 'value':
-                    smoothing.loc[-1] = prior
-
-                if self.handle_missing == 'return_nan':
-                    smoothing.loc[values.loc[np.nan]] = np.nan
-                elif self.handle_missing == 'value':
-                    smoothing.loc[-2] = prior
+                smoothing = util.finalize_encoding_mapping(
+                    smoothing, values, self.handle_unknown, self.handle_missing, prior
+                )
 
                 mapping[col] = smoothing
 
@@ -291,8 +319,13 @@ class TargetEncoder( util.SupervisedTransformerMixin,util.BaseEncoder):
         X = self.ordinal_encoder.transform(X)
 
         if self.handle_unknown == 'error':
-            if X[self.cols].isin([-1]).any().any():
-                raise ValueError('Unexpected categories found in dataframe')
+            util.raise_if_unknown_categories(
+                X,
+                self.cols,
+                known_categories={
+                    m['col']: m['mapping'].to_numpy() for m in self.ordinal_encoder.mapping
+                },
+            )
 
         X = self.target_encode(X)
         return X

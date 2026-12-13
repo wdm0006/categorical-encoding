@@ -1,9 +1,47 @@
 """Tests for the HashingEncoder."""
+import hashlib
+import math
+import multiprocessing
 from unittest import TestCase
 
 import category_encoders as encoders
+import numpy as np
 import pandas as pd
+import pytest
 from pandas.testing import assert_frame_equal, assert_index_equal
+import pytest
+
+
+@pytest.mark.parametrize('hash_method', ['md5', 'sha256', 'sm3', 'ripemd160'])
+@pytest.mark.parametrize('return_df', [True, False])
+@pytest.mark.parametrize('max_process', [1, 2])
+def test_available_hash_methods(hash_method, return_df, max_process):
+    """Available fixed-length algorithms produce the expected hash buckets."""
+    if hash_method not in hashlib.algorithms_available:
+        pytest.skip(f'{hash_method} is unavailable in this Python build')
+    df = pd.DataFrame(
+        {'city': ['paris', 'tokyo', 'paris', None], 'amount': [1, 2, 3, 4]},
+        index=pd.Index([13, 27, 45, 72], name='record'),
+        dtype=object,
+    )
+    before = df.copy(deep=True)
+    expected = np.zeros((len(df), 8), dtype=int)
+    for row, value in enumerate(df['city']):
+        if value is not None:
+            bucket = int(hashlib.new(hash_method, value.encode('utf-8')).hexdigest(), 16) % 8
+            expected[row, bucket] += 1
+    expected = pd.DataFrame(expected, index=df.index, columns=[f'col_{i}' for i in range(8)])
+    expected['amount'] = df['amount']
+    encoder = encoders.HashingEncoder(
+        cols=['city'], n_components=8, hash_method=hash_method,
+        max_process=max_process, return_df=return_df,
+    )
+    result = encoder.fit_transform(df)
+    if return_df:
+        assert_frame_equal(result, expected)
+    else:
+        np.testing.assert_array_equal(result, expected.to_numpy())
+    assert_frame_equal(df, before)
 
 
 class TestHashingEncoder(TestCase):
@@ -61,3 +99,214 @@ class TestHashingEncoder(TestCase):
             {'col_0': [0, 1, 1], 'col_1': [2, 0, 1], 'col_2': [0, 1, 0], 'col_3': [0, 0, 0]}
         )
         pd.testing.assert_frame_equal(encoder.transform(df), expected_df)
+
+
+class TestHashingHardening(TestCase):
+    """Hardening tests for HashingEncoder mutation survivors."""
+
+    @staticmethod
+    def _bucket(value, n_components=8, method='md5'):
+        """Independent hashlib reference for the bucket a value lands in."""
+        digest = hashlib.new(method, str(value).encode('utf-8'))
+        return int(digest.hexdigest(), 16) % n_components
+
+    def test_duplicate_values_within_a_row_accumulate(self):
+        """Two identical values in one row increment the same bucket twice.
+
+        Mutant category_encoders/hashing.py::hash_chunk mutmut_34
+        (counts += 1 -> = 1) collapses duplicates to a single hit.
+        """
+        df = pd.DataFrame({'a': ['x', 'x'], 'b': ['x', None]})
+        encoder = encoders.HashingEncoder(n_components=8)
+        encoder.fit(df)
+        out = encoder.transform(df)
+        bucket = self._bucket('x')
+        self.assertEqual(out.iloc[0, bucket], 2)
+        self.assertEqual(out.iloc[0].sum(), 2)
+
+    def test_none_values_are_skipped(self):
+        """None entries are not hashed; only real values hit buckets.
+
+        Mutant category_encoders/hashing.py::hash_chunk mutmut_16
+        (if val is not None -> if val is None) hashes None instead of the
+        present values, leaving the value's bucket cold.
+        """
+        df = pd.DataFrame({'a': ['x', 'x'], 'b': [None, None]})
+        encoder = encoders.HashingEncoder(n_components=8)
+        encoder.fit(df)
+        out = encoder.transform(df)
+        bucket = self._bucket('x')
+        self.assertEqual(out.iloc[0, bucket], 1)
+        self.assertEqual(out.iloc[1, bucket], 1)
+        self.assertEqual(out.iloc[0].sum(), 1)
+
+    def test_hash_method_is_respected(self):
+        """The configured hash_method must drive the hashing.
+
+        Mutant category_encoders/hashing.py::_transform mutmut_17 drops the
+        hashing_method keyword, silently falling back to the md5 default.
+        """
+        df = pd.DataFrame({'a': ['x', 'y', 'z'], 'b': ['p', 'q', 'r']})
+        md5_out = (
+            encoders.HashingEncoder(n_components=8, hash_method='md5')
+            .fit(df)
+            .transform(df)
+        )
+        sha_out = (
+            encoders.HashingEncoder(n_components=8, hash_method='sha256')
+            .fit(df)
+            .transform(df)
+        )
+        self.assertFalse(np.array_equal(md5_out.to_numpy(), sha_out.to_numpy()))
+
+    def test_default_construction_attributes(self):
+        """Documented constructor defaults survive mutation.
+
+        Mutants dropping super().__init__ keywords (handle_unknown /
+        handle_missing) or flipping defaults (n_components, hash_method,
+        verbose) are visible on these attributes.
+        """
+        encoder = encoders.HashingEncoder()
+        self.assertEqual(encoder.n_components, 8)
+        self.assertEqual(encoder.hash_method, 'md5')
+        self.assertEqual(encoder.verbose, 0)
+        self.assertEqual(encoder.handle_unknown, 'does not apply')
+        self.assertEqual(encoder.handle_missing, 'does not apply')
+
+    def test_max_process_ladder_clamps_auto_selection(self):
+        """max_process=0 auto-selects a worker count clamped to [1, 128].
+
+        Covers the auto-selection ladder in __init__ (the non-Windows branch
+        with its lower and upper clamps) and passes an explicit value through.
+        """
+        expected = min(max(int(math.ceil(multiprocessing.cpu_count() / 2)), 1), 128)
+        self.assertEqual(expected, encoders.HashingEncoder().max_process)
+        self.assertEqual(1, encoders.HashingEncoder(max_process=1).max_process)
+
+    def test_parallel_path_matches_single_process_result(self):
+        """The ProcessPoolExecutor path hashes identically to the single-process path."""
+        df = pd.DataFrame({'c': ['a', 'b', 'c'] * 6, 'd': ['x', 'y'] * 9})
+        single = encoders.HashingEncoder(max_process=1, n_components=4).fit_transform(df)
+        parallel = encoders.HashingEncoder(max_process=2, n_components=4).fit_transform(df)
+        assert_frame_equal(single, parallel)
+
+    def test_max_process_windows_and_clamp_ladder(self):
+        """Windows picks 1 worker with spawn; the CPU-derived count clamps to [1, 128].
+
+        Covers the platform branches of the __init__ ladder that a Linux host
+        cannot reach naturally.
+        """
+        from unittest.mock import patch
+
+        with (
+            patch('category_encoders.hashing.platform.system', return_value='Windows'),
+            patch('category_encoders.hashing.multiprocessing.cpu_count', return_value=8),
+        ):
+            windows_encoder = encoders.HashingEncoder()
+        self.assertEqual(1, windows_encoder.max_process)
+        self.assertEqual('spawn', windows_encoder.process_creation_method)
+
+        with (
+            patch('category_encoders.hashing.platform.system', return_value='Linux'),
+            patch('category_encoders.hashing.multiprocessing.cpu_count', return_value=0),
+        ):
+            self.assertEqual(1, encoders.HashingEncoder().max_process)
+
+        with (
+            patch('category_encoders.hashing.platform.system', return_value='Linux'),
+            patch('category_encoders.hashing.multiprocessing.cpu_count', return_value=300),
+        ):
+            self.assertEqual(128, encoders.HashingEncoder().max_process)
+
+    def test_transform_before_fit_raises(self):
+        """Unfitted transform raises the documented NotFittedError contract."""
+        df = pd.DataFrame({'c': ['a', 'b']})
+        with self.assertRaisesRegex(ValueError, 'not fitted yet'):
+            encoders.HashingEncoder().transform(df)
+
+    def test_transform_with_no_cols_is_identity(self):
+        """cols=[] short-circuits transform to the (converted) input frame."""
+        df = pd.DataFrame({'c': ['a', 'b']})
+        encoder = encoders.HashingEncoder(cols=[])
+        encoder.fit(df)
+        assert_frame_equal(df, encoder.transform(df))
+
+    def test_hashing_trick_rejects_unknown_method(self):
+        """hashing_trick rejects a hashing method hashlib does not offer."""
+        df = pd.DataFrame({'c': ['a', 'b']})
+        with self.assertRaisesRegex(ValueError, 'not available'):
+            encoders.HashingEncoder().hashing_trick(df, hashing_method='not-a-hash')
+
+    def test_hashing_trick_without_copy_hashes_in_place(self):
+        """make_copy=False hashes the frame in place and returns the same object."""
+        df = pd.DataFrame({'c': ['a', 'b']})
+        result = encoders.HashingEncoder().hashing_trick(df.copy(), make_copy=False)
+        # With cols=None every column is hashed away and replaced by hashed columns.
+        self.assertEqual([], [col for col in result.columns if col == 'c'])
+
+    def test_hashing_trick_hashes_all_columns_by_default(self):
+        """hashing_trick with cols=None hashes every column.
+
+        Mutant category_encoders/hashing.py::hashing_trick mutmut_15
+        (cols = X.columns -> cols = None) selects no columns.
+        """
+        df = pd.DataFrame({'a': ['x', 'y'], 'b': ['p', 'q']})
+        trick = encoders.HashingEncoder().hashing_trick(df, N=3)
+        self.assertEqual(trick.shape, (2, 3))
+        self.assertEqual(trick.iloc[0].sum(), 2)
+
+
+def test_default_constructor_attributes():
+    enc = encoders.HashingEncoder()
+    assert enc.max_sample == 0
+    assert enc.n_components == 8
+    assert enc.hash_method == 'md5'
+    expected_max_process = min(max(int(math.ceil(multiprocessing.cpu_count() / 2)), 1), 128)
+    assert enc.max_process == expected_max_process
+
+
+def test_pooling_params_are_stored():
+    enc = encoders.HashingEncoder(
+        min_group_size=5, min_group_name='rare', combine_min_nan_groups=True
+    )
+    assert enc.min_group_size == 5
+    assert enc.min_group_name == 'rare'
+    assert enc.combine_min_nan_groups is True
+
+
+def test_max_process_above_limit_recomputes_from_cpu_count():
+    # 128 is outside the accepted range(1, 128), so the encoder must fall back
+    # to half the logical CPU count rather than accepting the passed value.
+    enc = encoders.HashingEncoder(max_process=128)
+    expected = min(max(int(math.ceil(multiprocessing.cpu_count() / 2)), 1), 128)
+    assert enc.max_process == expected
+
+
+def test_transform_before_fit_exact_message():
+    enc = encoders.HashingEncoder(cols=['a'])
+    X = pd.DataFrame({'a': ['x', 'y']})
+    with pytest.raises(
+        ValueError,
+        match=r'^Must train encoder before it can be used to transform data\.$',
+    ):
+        enc._transform(X)
+
+
+def test_output_dtype_is_integer():
+    X = pd.DataFrame({'a': ['x', 'y', 'z']})
+    out = encoders.HashingEncoder(cols=['a']).fit_transform(X)
+    assert all(np.issubdtype(dt, np.integer) for dt in out.dtypes)
+
+
+def test_hash_method_changes_encoding():
+    X = pd.DataFrame({'a': ['hello', 'world', 'foo', 'bar']})
+    md5_out = encoders.HashingEncoder(hash_method='md5').fit_transform(X)
+    sha_out = encoders.HashingEncoder(hash_method='sha256').fit_transform(X)
+    assert not md5_out.equals(sha_out)
+
+
+def test_parallel_matches_serial_output():
+    X = pd.DataFrame({'a': ['x', 'y', 'z', 'x'] * 10})
+    parallel = encoders.HashingEncoder(max_process=2).fit_transform(X)
+    serial = encoders.HashingEncoder(max_process=1).fit_transform(X)
+    assert_frame_equal(parallel, serial)

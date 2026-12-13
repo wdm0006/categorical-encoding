@@ -11,7 +11,7 @@ from typing import Sequence
 
 import numpy as np
 import pandas as pd
-from sklearn.base import BaseEstimator
+from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.exceptions import NotFittedError
 
 import category_encoders.utils as util
@@ -34,7 +34,7 @@ class QuantileEncoder(util.SupervisedTransformerMixin, util.BaseEncoder):
         float indicating statistical quantile. ´0.5´ for median.
     m: float
         this is the “m” in the m-probability estimate. Higher value of m results into
-        stronger shrinking. M is non-negative. 0 for no smoothing.
+        stronger shrinking. M must be finite and non-negative. 0 for no smoothing.
     cols: list
         a list of columns to encode, if None, all string columns will be encoded.
     drop_invariant: bool
@@ -42,12 +42,41 @@ class QuantileEncoder(util.SupervisedTransformerMixin, util.BaseEncoder):
     return_df: bool
         boolean for whether to return a pandas DataFrame from transform
         (otherwise it will be a numpy array).
-    handle_missing: str
+    handle_missing: str, int, float or callable
         options are 'error', 'return_nan'  and 'value', defaults to 'value',
-        which returns the target quantile.
-    handle_unknown: str
+        which returns the target quantile. A number is used as the encoded value
+        for missing values that were not seen at fit time, and a callable
+        fn(value, mapping) is evaluated once per column when the mapping is
+        finalized during fit.
+    handle_unknown: str, int, float or callable
         options are 'error', 'return_nan' and 'value', defaults to 'value',
-        which returns the target quantile.
+        which returns the target quantile. A number is used as the encoded value
+        for unseen categories, and a callable fn(value, mapping) is evaluated
+        once per column when the mapping is finalized during fit.
+
+    Notes
+    -----
+    Columns in which every category is unique (id-like columns) are not
+    encoded with their own category statistics: all their categories are
+    encoded with the prior quantile instead, which prevents overfitting on
+    identifier-like columns.
+
+    min_group_size: int or float, optional
+        minimum group size needed for a category to be encoded as its own
+        group; smaller categories are lumped into a single "leftovers" group
+        before fitting. An int is an absolute group size, a float is a
+        fraction of the number of rows. Default None, which disables lumping.
+    min_group_name: str, optional
+        name of the leftovers group created by `min_group_size`. Default
+        None, in which case the names of the lumped categories are joined
+        alphabetically with a `_` delimiter. The generated name is suffixed
+        with `#` as needed to keep it distinct from retained categories. An
+        explicit name that matches a retained category raises `ValueError`.
+    combine_min_nan_groups: bool or 'force', optional
+        whether the missing-values group is folded into the leftovers group
+        created by `min_group_size`. True folds it in when it is itself below
+        the threshold (the default), 'force' always folds it in, and False
+        never does. 'force' requires `handle_missing` != 'return_nan'.
 
     Example
     -------
@@ -111,6 +140,11 @@ class QuantileEncoder(util.SupervisedTransformerMixin, util.BaseEncoder):
         handle_unknown: str = 'value',
         quantile: float = 0.5,
         m: float = 1.0,
+        min_group_size: int | float | None = None,
+        min_group_name: str | None = None,
+        combine_min_nan_groups: bool | str | None = None,
+        composite_cols: list[tuple[str, ...]] | None = None,
+        keep_components: bool = False,
     ):
         super().__init__(
             verbose=verbose,
@@ -119,6 +153,11 @@ class QuantileEncoder(util.SupervisedTransformerMixin, util.BaseEncoder):
             return_df=return_df,
             handle_unknown=handle_unknown,
             handle_missing=handle_missing,
+            min_group_size=min_group_size,
+            min_group_name=min_group_name,
+            combine_min_nan_groups=combine_min_nan_groups,
+            composite_cols=composite_cols,
+            keep_components=keep_components,
         )
         self.ordinal_encoder = None
         self.mapping = None
@@ -126,6 +165,8 @@ class QuantileEncoder(util.SupervisedTransformerMixin, util.BaseEncoder):
         self.m = m
 
     def _fit(self, X: pd.DataFrame, y: pd.Series, **kwargs) -> None:
+        util.validate_numeric_param(self.m, 'm')
+
         y = y.astype(float)
 
         self.ordinal_encoder = OrdinalEncoder(
@@ -169,15 +210,13 @@ class QuantileEncoder(util.SupervisedTransformerMixin, util.BaseEncoder):
                 stats['count'] + self.m
             )
 
-            if self.handle_unknown == 'return_nan':
-                estimate.loc[-1] = np.nan
-            elif self.handle_unknown == 'value':
-                estimate.loc[-1] = prior
+            # Ignore unique columns. This helps to prevent overfitting on id-like columns
+            if len(stats) == len(y):
+                estimate[:] = prior
 
-            if self.handle_missing == 'return_nan':
-                estimate.loc[values.loc[np.nan]] = np.nan
-            elif self.handle_missing == 'value':
-                estimate.loc[-2] = prior
+            estimate = util.finalize_encoding_mapping(
+                estimate, values, self.handle_unknown, self.handle_missing, prior
+            )
 
             mapping[col] = estimate
 
@@ -187,8 +226,13 @@ class QuantileEncoder(util.SupervisedTransformerMixin, util.BaseEncoder):
         X = self.ordinal_encoder.transform(X)
 
         if self.handle_unknown == 'error':
-            if X[self.cols].isin([-1]).any().any():
-                raise ValueError('Unexpected categories found in dataframe')
+            util.raise_if_unknown_categories(
+                X,
+                self.cols,
+                known_categories={
+                    m['col']: m['mapping'].to_numpy() for m in self.ordinal_encoder.mapping
+                },
+            )
 
         X = self.quantile_encode(X)
         return X
@@ -204,7 +248,7 @@ class QuantileEncoder(util.SupervisedTransformerMixin, util.BaseEncoder):
 
 
 # todo does not fit in schema since it is an ensemble of other encoders
-class SummaryEncoder(BaseEstimator):
+class SummaryEncoder(TransformerMixin, BaseEstimator):
     """Summary Encoding for categorical features.
 
     It's an encoder designed for creating richer representations by applying quantile
@@ -218,7 +262,7 @@ class SummaryEncoder(BaseEstimator):
         list of floats indicating the statistical quantiles. Each element represent a column
     m: float
         this is the “m” in the m-probability estimate. Higher value of m results into stronger
-        shrinking. M is non-negative. 0 for no smoothing.
+        shrinking. M must be finite and non-negative. 0 for no smoothing.
     cols: list
         a list of columns to encode, if None, all string columns will be encoded.
     drop_invariant: bool
@@ -226,12 +270,24 @@ class SummaryEncoder(BaseEstimator):
     return_df: bool
         boolean for whether to return a pandas DataFrame from transform
         (otherwise it will be a numpy array).
-    handle_missing: str
+    handle_missing: str, int, float or callable
         options are 'error', 'return_nan'  and 'value', defaults to 'value',
-        which returns the target quantile.
-    handle_unknown: str
+        which returns the target quantile. A number is used as the encoded value
+        for missing values that were not seen at fit time, and a callable
+        fn(value, mapping) is evaluated once per column when the mapping is
+        finalized during fit.
+    handle_unknown: str, int, float or callable
         options are 'error', 'return_nan' and 'value', defaults to 'value',
-        which returns the target quantile.
+        which returns the target quantile. A number is used as the encoded value
+        for unseen categories, and a callable fn(value, mapping) is evaluated
+        once per column when the mapping is finalized during fit.
+
+    Notes
+    -----
+    Each quantile is encoded by an underlying QuantileEncoder, so columns in
+    which every category is unique (id-like columns) are encoded with the
+    prior quantile at every quantile, which prevents overfitting on
+    identifier-like columns.
 
     Example
     -------
@@ -316,6 +372,14 @@ class SummaryEncoder(BaseEstimator):
         self.m = m
         self.encoder_list = None
 
+    def set_params(self, **params):
+        """Set parameters and refresh column selection when explicitly changed."""
+        super().set_params(**params)
+        if 'cols' in params:
+            self.use_default_cols = self.cols is None
+            self.use_all_cols = isinstance(self.cols, str) and self.cols.lower() == 'all'
+        return self
+
     def fit(self, X: util.X_type, y: util.y_type) -> SummaryEncoder:
         """Fits the encoder according to X and y by fitting the individual encoders.
 
@@ -334,6 +398,7 @@ class SummaryEncoder(BaseEstimator):
 
         """
         X, y = util.convert_inputs(X, y)
+        util.validate_numeric_param(self.m, 'm')
         self.feature_names_in_ = X.columns.tolist()
         self.n_features_in_ = len(self.feature_names_in_)
 
@@ -400,8 +465,18 @@ class SummaryEncoder(BaseEstimator):
 
         """
         if self.encoder_list is None:
-            raise ValueError('Must train encoder before it can be used to transform data.')
-        X, y = util.convert_inputs(X, y)
+            # Match the BaseEncoder contract: NotFittedError (a ValueError subclass,
+            # so callers catching ValueError keep working).
+            raise NotFittedError(
+                'This SummaryEncoder instance is not fitted yet: '
+                'must train encoder before it can be used to transform data.'
+            )
+        # Arraylike input has no column names. The inner encoders were fitted on the
+        # same columns, so they re-attach the fitted names and dtypes (GH #406).
+        columns = self.encoder_list[0]._transform_input_columns(X)
+        X, y = util.convert_inputs(X, y, columns=columns)
+        if columns is not None:
+            X = self.encoder_list[0]._restore_fitted_dtypes(X)
 
         orig_cols = X.columns
         transformed_df = X.copy()
@@ -475,7 +550,7 @@ class SummaryEncoder(BaseEstimator):
         """
         in_feats = getattr(self, 'feature_names_in_', None)
         if isinstance(in_feats, list):
-            in_feats = np.array(in_feats)
+            in_feats = pd.Index(in_feats, dtype=object, tupleize_cols=False).to_numpy()
         if not isinstance(in_feats, np.ndarray):
             raise NotFittedError('Estimator has to be fitted to return feature names.')
         else:

@@ -16,6 +16,31 @@ class TestGrayEncoder(TestCase):
         expected = pd.DataFrame([[1, 1], [1, 1], [0, 1]], columns=['0_0', '0_1'])
         pd.testing.assert_frame_equal(out, expected)
 
+    def test_gray_sorting_ordered_categorical(self):
+        """An ordered Categorical is coded in its declared order, not by label.
+
+        Consecutive levels must then differ by exactly one bit. Sorting by label
+        put 'high' before 'low' and 'medium', so the codes of neighbouring levels
+        differed by up to three bits.
+        """
+        levels = ['low', 'medium', 'high', 'very high']
+        X = pd.DataFrame({'size': pd.Categorical(levels, categories=levels, ordered=True)})
+        out = encoders.GrayEncoder().fit_transform(X)
+        expected = pd.DataFrame(
+            [[0, 0, 1], [0, 1, 1], [0, 1, 0], [1, 1, 0]],
+            columns=['size_0', 'size_1', 'size_2'],
+        )
+        pd.testing.assert_frame_equal(out, expected)
+
+        # an unordered Categorical declares no order, so it keeps the label sort
+        X['size'] = X['size'].cat.as_unordered()
+        out = encoders.GrayEncoder().fit_transform(X)
+        expected = pd.DataFrame(
+            [[0, 1, 1], [0, 1, 0], [0, 0, 1], [1, 1, 0]],
+            columns=['size_0', 'size_1', 'size_2'],
+        )
+        pd.testing.assert_frame_equal(out, expected)
+
     def test_inverse_transform_round_trip(self):
         """inverse_transform should recover the original categories.
 
@@ -69,7 +94,7 @@ class TestGrayEncoder(TestCase):
         self.assertEqual(len(encoder.mapping[0].keys()), 2)
 
         actual_ordinal_encoding = encoder.ordinal_encoder.mapping[0]['mapping']
-        actual_ordinal_encoding.index = actual_ordinal_encoding.index.fillna('nan')
+        actual_ordinal_encoding.index = actual_ordinal_encoding.index.astype(object).fillna('nan')
         self.assertDictEqual(actual_ordinal_encoding.to_dict(), expected_ordinal_mapping)
         pd.testing.assert_frame_equal(encoder.mapping[0]['mapping'], expected_mapping)
 
@@ -122,3 +147,23 @@ class TestGrayEncoder(TestCase):
             n, n_bits = test_input
             out = encoders.GrayEncoder.gray_code(n, n_bits)
             self.assertEqual(out, expected_output)
+
+
+class TestGrayHardening(TestCase):
+    """Contract tests for GrayEncoder inverse behavior."""
+
+    def test_inverse_round_trip_two_categories(self):
+        """Round-trip a 2-category column through the Gray code path.
+
+        The smallest possible Gray mapping still carries sentinel rows in its
+        binary mapping, so both encoded columns exist; inverse must restore
+        the original strings and dtypes.
+        """
+        df = pd.DataFrame({'x': ['a', 'b', 'a', 'b']})
+        enc = encoders.GrayEncoder()
+        enc.fit(df)
+        encoded = enc.transform(df)
+        self.assertEqual(len([c for c in encoded.columns if c.startswith('x_')]), 2)
+        restored = enc.inverse_transform(encoded)
+        pd.testing.assert_frame_equal(restored, df)
+
