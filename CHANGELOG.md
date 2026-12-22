@@ -1,6 +1,13 @@
 unreleased
 ==========
 
+* Fix: Fixed issue#653 - ``HashingEncoder`` now maps all missing markers
+  (``None``, ``np.nan``, ``pd.NA``, ``pd.NaT``) to the same all-zero row,
+  detected via ``pd.isna`` before hashing. Previously only ``None`` was
+  skipped while the other markers were hashed as ordinary values, and a
+  literal ``'nan'`` string was indistinguishable from ``np.nan``. The
+  literal string ``'nan'`` continues to hash normally.
+
 * Fix: ``GrayEncoder.inverse_transform`` now recovers the original categories.
   Previously it inherited the positional base-N decoder from ``BaseNEncoder``,
   which cannot invert a Gray code (consecutive code words differ by a single
