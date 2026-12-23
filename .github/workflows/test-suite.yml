@@ -79,6 +79,9 @@ jobs:
 
     steps:
     - uses: actions/checkout@v4
+      with:
+        # Full history so the changelog check can diff against the PR merge-base.
+        fetch-depth: 0
     - name: Set up Python
       uses: actions/setup-python@v5
       with:
@@ -100,7 +103,6 @@ jobs:
         # changes library or test code. Escape hatch: the 'no-changelog' label.
         # On push events there is no PR number, so the label check is skipped.
         BASE="origin/${{ github.base_ref }}"
-        git fetch --quiet origin "${{ github.base_ref }}"
         CHANGED=$(git diff --name-only "$(git merge-base "$BASE" HEAD)")
         if echo "$CHANGED" | grep -qE '^(category_encoders/|tests/)'; then
           if ! echo "$CHANGED" | grep -qx 'CHANGELOG.md'; then
