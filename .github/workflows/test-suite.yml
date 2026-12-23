@@ -99,7 +99,9 @@ jobs:
         # Require a CHANGELOG.md entry (presence, not issue refs) whenever a PR
         # changes library or test code. Escape hatch: the 'no-changelog' label.
         # On push events there is no PR number, so the label check is skipped.
-        CHANGED=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")
+        BASE="origin/${{ github.base_ref }}"
+        git fetch --quiet origin "${{ github.base_ref }}"
+        CHANGED=$(git diff --name-only "$(git merge-base "$BASE" HEAD)")
         if echo "$CHANGED" | grep -qE '^(category_encoders/|tests/)'; then
           if ! echo "$CHANGED" | grep -qx 'CHANGELOG.md'; then
             if [ -z "$NUMBER" ] || ! gh pr view "$NUMBER" --json labels -q '.labels[].name' | grep -qx 'no-changelog'; then
