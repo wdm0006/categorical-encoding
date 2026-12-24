@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import copy
 
+import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin
-from sklearn.model_selection import StratifiedKFold
+from sklearn.model_selection import KFold, StratifiedKFold
+from sklearn.utils.multiclass import type_of_target
 
 import category_encoders as encoders
 from category_encoders import utils
@@ -109,16 +111,20 @@ class PolynomialWrapper(BaseEstimator, TransformerMixin):
         # train the feature encoders, it is important to reset feature encoders first
         self.feature_encoders = {}
         for class_name, label in labels.items():
-            self.feature_encoders[class_name] = copy.deepcopy(self.feature_encoder).fit(X, label)
+            feature_encoder = copy.deepcopy(self.feature_encoder)
+            # transform selects and renames columns, so it needs data frames
+            feature_encoder.return_df = True
+            self.feature_encoders[class_name] = feature_encoder.fit(X, label)
+        return self
 
     def transform(self, X, y=None):
         """Encode new data."""
         # unite the input into pandas types
-        X = utils.convert_input(X)
+        X, y = utils.convert_inputs(X, y)
 
         # initialization
         encoded = None
-        feature_encoder = None
+        passthrough = []
         all_new_features = pd.DataFrame()
 
         # transform the features
@@ -131,8 +137,17 @@ class PolynomialWrapper(BaseEstimator, TransformerMixin):
                 y_transform = None
             encoded = feature_encoder.transform(X, y_transform)
 
+            # An encoder can rename, add or drop columns (SummaryEncoder, composite_cols,
+            # drop_invariant), so take all but the input columns that it passed through.
+            passthrough = [
+                col for col in feature_encoder.feature_names_in_ if col not in feature_encoder.cols
+            ]
+            kept = [col for col in feature_encoder.cols if col in encoded.columns]
+            new_features = encoded[
+                kept + [col for col in encoded.columns if col not in kept + passthrough]
+            ]
+
             # decorate the encoded features with the label class suffix
-            new_features = encoded[feature_encoder.cols]
             new_features.columns = [
                 str(column) + '_' + class_name for column in new_features.columns
             ]
@@ -142,13 +157,13 @@ class PolynomialWrapper(BaseEstimator, TransformerMixin):
         # add features that were not encoded
         result = pd.concat(
             (
-                encoded[encoded.columns[~encoded.columns.isin(feature_encoder.cols)]],
+                encoded[[col for col in encoded.columns if col in passthrough]],
                 all_new_features,
             ),
             axis=1,
         )
 
-        return result
+        return result if getattr(self.feature_encoder, 'return_df', True) else result.to_numpy()
 
     def fit_transform(self, X, y=None, **fit_params):
         """Fit encoder and encode the training data."""
@@ -202,8 +217,12 @@ class NestedCVWrapper(BaseEstimator, TransformerMixin):
         an instance of a supervised encoder.
 
     cv: int or sklearn cv Object
-        if an int is given, StratifiedKFold is used by default, where the int
-        is the number of folds.
+        if an int is given, it is the number of folds of a StratifiedKFold for
+        binary and multiclass targets, or of a KFold otherwise (for example
+        a continuous target).
+        Train and test rows must be disjoint within each split. Test folds
+        must include every input row exactly once. Splitters with missing or
+        repeated test rows, such as TimeSeriesSplit or RepeatedKFold, are not supported.
 
     shuffle: boolean, optional
         whether to shuffle each classes samples before splitting into batches.
@@ -266,14 +285,12 @@ class NestedCVWrapper(BaseEstimator, TransformerMixin):
         self.shuffle = shuffle
         self.random_state = random_state
 
-        if isinstance(cv, int):
-            self.cv = StratifiedKFold(n_splits=cv, shuffle=shuffle, random_state=random_state)
-        else:
-            self.cv = cv
+        self.cv = cv
 
     def fit(self, X, y, **kwargs):
         """Fit on the base feature_encoder without nested cross validation."""
         self.feature_encoder.fit(X, y, **kwargs)
+        return self
 
     def transform(self, X):
         """Transform on the base feature_encoder without nested cross validation."""
@@ -288,7 +305,7 @@ class NestedCVWrapper(BaseEstimator, TransformerMixin):
                   and n_features is the number of features.
         :param y: array-like, shape = [n_samples]
                   Target values for the supervised encoder.
-        :param X_test, optional: array-like, shape = [m_samples, n_features]
+        :param X_test: array-like, shape = [m_samples, n_features]
                        or a tuple of array-likes (X_test, X_valid...)
                        Vectors to be used for inference by an encoder
                        (e.g. test or validation sets) trained on the
@@ -296,22 +313,81 @@ class NestedCVWrapper(BaseEstimator, TransformerMixin):
         :param groups: Groups to be passed to the cv method, e.g. for GroupKFold
         :param fit_params:
         :return: array, shape = [n_samples, n_numeric + N]
-                 Transformed values with encoding applied.
+                 Transformed values with encoding applied. Rows are returned
+                 in the input's original order. Every fold must produce the same
+                 features in the same order as the full fit.
                  Returns multiple arrays if X_test is not None
         """
         X, y = utils.convert_inputs(X, y)
 
-        # Get out-of-fold encoding for the training data
-        out_of_fold = pd.DataFrame()
+        if isinstance(self.cv, int):
+            # StratifiedKFold only splits class labels, so a continuous target gets KFold
+            splitter = StratifiedKFold if type_of_target(y) in ('binary', 'multiclass') else KFold
+            cv = splitter(n_splits=self.cv, shuffle=self.shuffle, random_state=self.random_state)
+        else:
+            cv = self.cv
 
-        for trn_idx, oof_idx in self.cv.split(X, y, groups):
+        splits = list(cv.split(X, y, groups))
+        test_indices = (
+            np.concatenate([test for _, test in splits]) if splits else np.array([], dtype=int)
+        )
+        if (
+            test_indices.shape != (len(X),)
+            or not np.issubdtype(test_indices.dtype, np.integer)
+            or not np.array_equal(np.sort(test_indices), np.arange(len(X)))
+        ):
+            raise ValueError(
+                'NestedCVWrapper requires a partition: '
+                'test folds must include each row exactly once.'
+            )
+
+        # A complete test partition can still leak targets within a split.
+        held_out = np.zeros(len(X), dtype=bool)
+        for train, test in splits:
+            held_out[test] = True
+            if held_out[train].any():
+                raise ValueError(
+                    'NestedCVWrapper: train and test rows must be disjoint within each split.'
+                )
+            held_out[test] = False
+
+        # Get out-of-fold encoding for the training data
+        folds = []
+        fold_columns = []
+        # order[i] = concat position holding X's row i. cv.split() yields positional indices,
+        # so with a shuffling splitter the concatenated folds arrive out of input order
+        order = np.empty(len(X), dtype=int)
+        row_cursor = 0
+
+        for trn_idx, oof_idx in splits:
             feature_encoder = copy.deepcopy(self.feature_encoder)
             feature_encoder.fit(X.iloc[trn_idx], y.iloc[trn_idx])
-            out_of_fold = pd.concat([out_of_fold, feature_encoder.transform(X.iloc[oof_idx])])
+            fold_out = feature_encoder.transform(X.iloc[oof_idx])
+            order[np.asarray(oof_idx)] = np.arange(row_cursor, row_cursor + len(oof_idx))
+            row_cursor += len(fold_out)
+            folds.append(fold_out)
+            if hasattr(feature_encoder, 'get_feature_names_out'):
+                fold_columns.append(pd.Index(feature_encoder.get_feature_names_out()))
 
         # Train the encoder on all the training data for testing data
         self.feature_encoder = copy.deepcopy(self.feature_encoder)
         self.feature_encoder.fit(X, y)
+
+        # With drop_invariant, equally wide folds can keep different features.
+        # pandas would silently fill the missing columns with NaN on concatenation.
+        if fold_columns:
+            columns = pd.Index(self.feature_encoder.get_feature_names_out())
+            if any(not cols.equals(columns) for cols in fold_columns):
+                raise ValueError(
+                    'NestedCVWrapper requires the same features in every fold and the full fit. '
+                    'If using drop_invariant=True, try setting it to False.'
+                )
+
+        # Restore input order by position, even when index labels repeat.
+        if folds and isinstance(folds[0], np.ndarray):
+            out_of_fold = np.concatenate(folds, axis=0)[order]
+        else:
+            out_of_fold = pd.concat(folds).iloc[order] if folds else pd.DataFrame()
 
         if X_test is None:
             return out_of_fold

@@ -26,12 +26,14 @@ __Unsupervised:__
  * Helmert Contrast [2][3]
  * Ordinal [2][3]
  * One-Hot [2][3]
+ * Multi-Hot [17]
  * Rank Hot [15]
  * Polynomial Contrast [2][3]
  * Sum Contrast [2][3]
 
 __Supervised:__
  * CatBoost [11]
+ * Count Target Encoding [17]
  * Generalized Linear Mixed Model [12] 
  * James-Stein Estimator [9]
  * LeaveOneOut [4]
@@ -44,15 +46,15 @@ __Supervised:__
 Installation
 ------------
 
-The package requires: `numpy`, `statsmodels`, and `scipy`.
+The package requires Python 3.11 or newer, `numpy`, `pandas`, `scikit-learn`, and `scipy`.
 
-To install the package, execute:
+To install from a source checkout, run from the repository root:
 
 ```shell
-$ python setup.py install
+pip install .
 ```
 
-or 
+or install from PyPI:
 
 ```shell
 pip install category_encoders
@@ -62,6 +64,12 @@ or
 
 ```shell
 conda install -c conda-forge category_encoders
+```
+
+To use `GLMMEncoder`, install the optional `statsmodels` dependency with the `glmm` extra:
+
+```shell
+pip install 'category_encoders[glmm]'
 ```
 
 To install the development version, you may use:
@@ -82,7 +90,7 @@ Examples
 --------
 There are two types of encoders: unsupervised and supervised. An unsupervised example:
 ```python
-from category_encoders import *
+from category_encoders import BinaryEncoder
 import pandas as pd
 
 # prepare some data with categorical features
@@ -101,7 +109,7 @@ numeric_dataset = enc.transform(X)
 
 And a supervised example:
 ```python
-from category_encoders import *
+from category_encoders import TargetEncoder
 import pandas as pd
 
 # prepare some training and test data with categorical features and a target
@@ -130,6 +138,7 @@ Furthermore, you may benefit from following wrappers:
  * NestedCVWrapper, which helps to prevent overfitting  
 
 Additional examples and benchmarks can be found in the `examples` directory.
+The `examples/encoding_examples.py` script evaluates encoders in a scikit-learn pipeline, so categorical encoding and scaling are fit separately in every cross-validation fold.
 
 Contributing
 ------------
@@ -156,3 +165,5 @@ References
  14. Gray Encoding. From https://en.wikipedia.org/wiki/Gray_code 
  15. Jacob Buckman, Aurko Roy, Colin Raffel, Ian Goodfellow: Thermometer Encoding: One Hot Way To Resist Adversarial Examples. From https://openreview.net/forum?id=S18Su--CW
  16. Fairness implications of encoding protected categorical attributes. Carlos Mougan, Jose Alvarez, Salvatore Ruggieri, and Steffen Staab.  In Proceedings of the 2023 AAAI/ACM Conference on AI, Ethics, and Society, AIES ’21, https://arxiv.org/abs/2201.11358
+ 17. scikit-learn MultiLabelBinarizer. From https://scikit-learn.org/stable/modules/generated/sklearn.preprocessing.MultiLabelBinarizer.html
+ 18. Big Learning Made Easy with Counts (the "Dracula" count-based target scheme). From https://learn.microsoft.com/en-us/archive/blogs/machinelearning/big-learning-made-easy-with-counts

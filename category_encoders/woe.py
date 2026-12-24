@@ -28,10 +28,15 @@ class WOEEncoder( util.SupervisedTransformerMixin,util.BaseEncoder):
     return_df: bool
         boolean for whether to return a pandas DataFrame from transform
         (otherwise it will be a numpy array).
-    handle_missing: str
+    handle_missing: str, int, float or callable
         options are 'return_nan', 'error' and 'value', defaults to 'value', which will assume WOE=0.
-    handle_unknown: str
+        A number is used as the encoded value for missing values that were not seen at fit time,
+        and a callable fn(value, mapping) is evaluated once per column when the mapping is
+        finalized during fit.
+    handle_unknown: str, int, float or callable
         options are 'return_nan', 'error' and 'value', defaults to 'value', which will assume WOE=0.
+        A number is used as the encoded value for unseen categories, and a callable
+        fn(value, mapping) is evaluated once per column when the mapping is finalized during fit.
     randomized: bool,
         adds Gaussian regularization noise to the encoded values during fit
         to decrease overfitting. The noise is multiplicative — encoded values
@@ -42,6 +47,23 @@ class WOEEncoder( util.SupervisedTransformerMixin,util.BaseEncoder):
     regularization: float
         the purpose of regularization is mostly to prevent division by zero.
         When regularization is 0, you may encounter division by zero.
+
+    min_group_size: int or float, optional
+        minimum group size needed for a category to be encoded as its own
+        group; smaller categories are lumped into a single "leftovers" group
+        before fitting. An int is an absolute group size, a float is a
+        fraction of the number of rows. Default None, which disables lumping.
+    min_group_name: str, optional
+        name of the leftovers group created by `min_group_size`. Default
+        None, in which case the names of the lumped categories are joined
+        alphabetically with a `_` delimiter. The generated name is suffixed
+        with `#` as needed to keep it distinct from retained categories. An
+        explicit name that matches a retained category raises `ValueError`.
+    combine_min_nan_groups: bool or 'force', optional
+        whether the missing-values group is folded into the leftovers group
+        created by `min_group_size`. True folds it in when it is itself below
+        the threshold (the default), 'force' always folds it in, and False
+        never does. 'force' requires `handle_missing` != 'return_nan'.
 
     Example
     -------
@@ -102,6 +124,11 @@ class WOEEncoder( util.SupervisedTransformerMixin,util.BaseEncoder):
         randomized=False,
         sigma=0.05,
         regularization=1.0,
+        min_group_size: int | float | None = None,
+        min_group_name: str | None = None,
+        combine_min_nan_groups: bool | str | None = None,
+        composite_cols=None,
+        keep_components=False,
     ):
         super().__init__(
             verbose=verbose,
@@ -110,6 +137,11 @@ class WOEEncoder( util.SupervisedTransformerMixin,util.BaseEncoder):
             return_df=return_df,
             handle_unknown=handle_unknown,
             handle_missing=handle_missing,
+            min_group_size=min_group_size,
+            min_group_name=min_group_name,
+            combine_min_nan_groups=combine_min_nan_groups,
+            composite_cols=composite_cols,
+            keep_components=keep_components,
         )
         self.ordinal_encoder = None
         self._sum = None
@@ -120,45 +152,62 @@ class WOEEncoder( util.SupervisedTransformerMixin,util.BaseEncoder):
         self.regularization = regularization
 
     def _fit(self, X, y, **kwargs):
+        util.validate_numeric_param(self.sigma, 'sigma')
+        util.validate_numeric_param(self.regularization, 'regularization')
         # The label must be binary with values {0,1}
         y = pd.Series(y)
-        unique = y.unique()
-        if len(unique) != 2:
-            raise ValueError(
-                'The target column y must be binary. But the target contains '
-                + str(len(unique))
-                + ' unique value(s).'
-            )
-        if y.isna().any():
-            raise ValueError('The target column y must not contain missing values.')
-        if np.max(unique) < 1:
-            msg = (
-                'The target column y must be binary with values {0, 1}. '
-                'Value 1 was not found in the target.'
-            )
-            raise ValueError(msg)
-        if np.min(unique) > 0:
-            msg = (
-                'The target column y must be binary with values {0, 1}. '
-                'Value 0 was not found in the target.'
-            )
-            raise ValueError(msg)
+        util.validate_binary_target(y)
 
-        self.ordinal_encoder = OrdinalEncoder(
-            verbose=self.verbose, cols=self.cols, handle_unknown='value', handle_missing='value'
+        # One ordinal pass: derive the category mapping read-only, then fit the
+        # helper encoder from that mapping. With a mapping supplied, fit only
+        # binds column metadata (the #503 contract: the mapping, not the data,
+        # is the source of truth), so it needs no full-frame pass over the data.
+        _, categories = OrdinalEncoder.ordinal_encoding(
+            X, cols=self.cols, handle_unknown='value', handle_missing='value'
         )
-        self.ordinal_encoder = self.ordinal_encoder.fit(X)
-        X_ordinal = self.ordinal_encoder.transform(X)
+        self.ordinal_encoder = OrdinalEncoder(
+            verbose=self.verbose,
+            cols=self.cols,
+            mapping=categories,
+            handle_unknown='value',
+            handle_missing='value',
+        )
+        self.ordinal_encoder.fit(X.iloc[0:0])
+
+        # Ordinal-encode one disposable copy in place for training.
+        X_ordinal = X.copy(deep=True)
+        OrdinalEncoder.ordinal_encoding(
+            X_ordinal,
+            mapping=self.ordinal_encoder.mapping,
+            cols=self.ordinal_encoder.cols,
+            handle_unknown=self.ordinal_encoder.handle_unknown,
+            handle_missing=self.ordinal_encoder.handle_missing,
+            index_start=self.ordinal_encoder.index_start,
+        )
 
         # Training
         self.mapping = self._train(X_ordinal, y)
 
     def _transform(self, X, y=None):
-        X = self.ordinal_encoder.transform(X)
+        # X is the private copy made by the transformer API (the #503 contract):
+        # ordinal-encode it in place instead of stacking another wrapper copy.
+        OrdinalEncoder.ordinal_encoding(
+            X,
+            mapping=self.ordinal_encoder.mapping,
+            cols=self.ordinal_encoder.cols,
+            handle_unknown=self.ordinal_encoder.handle_unknown,
+            handle_missing=self.ordinal_encoder.handle_missing,
+            index_start=self.ordinal_encoder.index_start,
+        )
 
         if self.handle_unknown == 'error':
-            if X[self.cols].isin([-1]).any().any():
-                raise ValueError('Unexpected categories found in dataframe')
+            util.raise_if_unknown_categories(
+                X,
+                self.cols,
+                known_categories={
+                    m['col']: m['mapping'].to_numpy() for m in self.ordinal_encoder.mapping
+                },
+            )
 
         # Loop over columns and replace nominal values with WOE
         X = self._score(X, y)
@@ -190,15 +239,9 @@ class WOEEncoder( util.SupervisedTransformerMixin,util.BaseEncoder):
             # Ignore unique values. This helps to prevent overfitting on id-like columns.
             woe[stats['count'] == 1] = 0
 
-            if self.handle_unknown == 'return_nan':
-                woe.loc[-1] = np.nan
-            elif self.handle_unknown == 'value':
-                woe.loc[-1] = 0
-
-            if self.handle_missing == 'return_nan':
-                woe.loc[values.loc[np.nan]] = np.nan
-            elif self.handle_missing == 'value':
-                woe.loc[-2] = 0
+            woe = util.finalize_encoding_mapping(
+                woe, values, self.handle_unknown, self.handle_missing, 0
+            )
 
             # Store WOE for transform() function
             mapping[col] = woe
@@ -206,13 +249,12 @@ class WOEEncoder( util.SupervisedTransformerMixin,util.BaseEncoder):
         return mapping
 
     def _score(self, X, y):
+        rng = check_random_state(self.random_state) if self.randomized and y is not None else None
         for col in self.cols:
             # Score the column
             X[col] = X[col].map(self.mapping[col])
 
-            # Randomization is meaningful only for training data -> we do it only if y is present
-            if self.randomized and y is not None:
-                random_state_generator = check_random_state(self.random_state)
-                X[col] = X[col] * random_state_generator.normal(1.0, self.sigma, X[col].shape[0])
+            if rng is not None:
+                X[col] = X[col] * rng.normal(1.0, self.sigma, X[col].shape[0])
 
         return X

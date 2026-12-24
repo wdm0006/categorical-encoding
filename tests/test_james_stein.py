@@ -1,8 +1,11 @@
 """Unit tests for the James-Stein encoder."""
 from unittest import TestCase  # or `from unittest import ...` if on Python 3.4+
+from unittest.mock import patch
 
 import category_encoders as encoders
 import numpy as np
+import pandas as pd
+import scipy
 
 
 class TestJamesSteinEncoder(TestCase):
@@ -38,6 +41,17 @@ class TestJamesSteinEncoder(TestCase):
         y = np.array([0, 1, 1, 1, 1])
         out = encoders.JamesSteinEncoder(return_df=False, model='independent').fit_transform(X, y)
         self.assertEqual([0, 1, 1, 1, 1], list(out), 'Should not result into division by zero')
+
+    def test_constant_target_independent(self):
+        """A constant target encodes known and unseen categories to that constant."""
+        X = pd.DataFrame({'x': ['a', 'a', 'b', 'b', 'c', 'c', 'd', 'd']})
+        for target in (0.0, 3.5):
+            with self.subTest(target=target):
+                encoder = encoders.JamesSteinEncoder(cols=['x'], model='independent')
+                encoded = encoder.fit_transform(X, np.full(len(X), target))
+                np.testing.assert_array_equal(encoded['x'], target)
+                query = pd.DataFrame({'x': ['a', 'unseen', None]})
+                np.testing.assert_array_equal(encoder.transform(query)['x'], target)
 
     def test_continuous_target(self):
         """Test the James-Stein encoder with continuous target."""
@@ -192,3 +206,186 @@ class TestJamesSteinEncoder(TestCase):
             'This is not a standard behaviour of James-Stein estimator. '
             'But it helps a lot if we treat id-like attributes as non-predictive.',
         )
+
+
+class TestJamesSteinHardening(TestCase):
+    """Hardening tests for JamesSteinEncoder mutation survivors."""
+
+    def test_independent_model_golden_values(self):
+        """Default-model (independent) estimates match captured golden values.
+
+        Locks _train_independent: the smoothing = i_var / (global_var + i_var)
+        * (unique_cnt - 3) / (unique_cnt - 1) shrinkage formula, where i_var is
+        the squared standard error var(y) / count(y) of a category mean and
+        global_var is the variance of the category means minus the mean of
+        i_var; mutants of
+        the operators and counts in that block shift the estimates away from
+        these values.
+        """
+        X = pd.DataFrame({'cat': ['a', 'b', 'c', 'd', 'e'] * 4})
+        y = pd.Series(
+            [1.5, 2.0, 1.0, 3.0, 2.5, 1.0, 0.5, 2.0, 3.5, 3.0,
+             2.0, 1.0, 0.5, 1.0, 2.5, 3.0, 3.5, 2.0, 1.5, 2.5]
+        )
+        out = encoders.JamesSteinEncoder(model='independent').fit_transform(X, y)
+        expected = [1.92401961, 1.86157025, 1.66741877, 2.11390102, 2.36148649]
+        np.testing.assert_allclose(out['cat'], np.tile(expected, 4), atol=1e-6)
+
+    def test_independent_model_matches_james_stein_for_equal_counts(self):
+        """Equal counts and variances reduce the independent model to James-Stein.
+
+        The shrinkage factor is then B = (k - 3) * V / SSE. The variance of the
+        observed category means includes their sampling noise V, so it has to be
+        removed before it is used as the variance of the true means. Otherwise
+        the shrinkage is too weak.
+        """
+        means = np.array([0.0, 0.3, 0.6, 0.9, 1.2, 1.5])
+        deviations = np.array([-1.0, -0.5, 0.5, 1.0])
+        X = pd.DataFrame({'cat': np.repeat(list('abcdef'), len(deviations))})
+        y = pd.Series(np.concatenate([m + deviations for m in means]))
+        out = encoders.JamesSteinEncoder(model='independent').fit_transform(X, y)['cat']
+
+        k = len(means)
+        V = np.var(deviations, ddof=1) / len(deviations)
+        prior = means.mean()
+        B = (k - 3) * V / ((means - prior) ** 2).sum()
+        expected = prior + (1 - B) * (means - prior)
+        np.testing.assert_allclose(out.values[:: len(deviations)], expected, atol=1e-10)
+
+    def test_independent_model_shrinks_small_categories_more(self):
+        """Categories with fewer observations are shrunk harder than larger ones.
+
+        Both categories share the same within-group variance, so only the
+        observation count differs. The independent model uses squared standard
+        errors (var / count), so the small category must move further towards
+        the prior than the large one.
+        """
+        rng = np.random.RandomState(0)
+        big = 3.0 + rng.normal(0, 1.0, size=2000)
+        small = 3.0 + rng.normal(0, 1.0, size=5)
+        fillers = [mu + rng.normal(0, 1.0, size=50) for mu in (0.0, 1.0, 2.0)]
+        X = pd.DataFrame({'cat': ['big'] * 2000 + ['small'] * 5
+                          + ['f1'] * 50 + ['f2'] * 50 + ['f3'] * 50})
+        y = pd.Series(np.concatenate([big, small] + fillers))
+        encoder = encoders.JamesSteinEncoder(cols=['cat'], model='independent')
+        out = encoder.fit_transform(X, y)['cat']
+        means = y.groupby(X['cat']).mean()
+        prior = y.mean()
+
+        def shrinkage(label):
+            estimate = out[X['cat'] == label].iloc[0]
+            return (means[label] - estimate) / (means[label] - prior)
+
+        self.assertLess(shrinkage('big'), shrinkage('small'))
+
+    def test_pooled_model_golden_values(self):
+        """Pooled-variance model estimates match captured golden values.
+
+        Locks _train_pooled: variance = target_var / count.mean(),
+        SSE = ((mean - prior) ** 2).sum(), and the B shrinkage arithmetic.
+        Mutants of those operators shift the estimates (e.g. variance / -> *
+        clips every B to 1 and collapses all estimates onto the prior).
+        """
+        X = pd.DataFrame({'cat': ['a', 'b', 'c', 'd', 'e'] * 4})
+        y = pd.Series(
+            [1.5, 2.0, 1.0, 3.0, 2.5, 1.0, 0.5, 2.0, 3.5, 3.0,
+             2.0, 1.0, 0.5, 1.0, 2.5, 3.0, 3.5, 2.0, 1.5, 2.5]
+        )
+        out = encoders.JamesSteinEncoder(model='pooled').fit_transform(X, y)
+        expected = [1.92437343, 1.86109023, 1.6712406, 2.11422306, 2.30407268]
+        np.testing.assert_allclose(out['cat'], np.tile(expected, 4), atol=1e-6)
+
+    def test_binary_model_golden_values(self):
+        """Binary-target (log-odds-ratio) estimates match captured values.
+
+        Locks _train_log_odds_ratio and its get_best_sigma optimizer: sigma
+        search and variance-term mutants shift the estimates away from these
+        values.
+        """
+        X = pd.DataFrame({'cat': ['a', 'b', 'c', 'd', 'e'] * 4})
+        y = pd.Series([0, 1, 0, 1, 1, 0, 0, 1, 0, 1, 1, 1, 0, 0, 1, 0, 1, 1, 1, 1])
+        out = encoders.JamesSteinEncoder(model='binary').fit_transform(X, y)
+        expected = [-1.00064993, 0.28554869, -0.3573236, -0.3573236, 1.12007235]
+        np.testing.assert_allclose(out['cat'], np.tile(expected, 4), atol=1e-6)
+
+    def test_binary_model_rejects_labels_other_than_zero_and_one(self):
+        """Reject two numeric classes that are not the required zero/one labels."""
+        X = pd.DataFrame({'cat': ['a', 'a', 'b', 'b']})
+        for labels in ([-1, 1], [0, 2]):
+            with self.subTest(labels=labels), self.assertRaisesRegex(ValueError, 'values'):
+                encoders.JamesSteinEncoder(model='binary').fit(X, labels * 2)
+
+    def test_beta_model_golden_values(self):
+        """Beta-model estimates match captured golden values.
+
+        Locks _train_beta: smoothing = count / (count + global_count) and
+        estimate = smoothing * mean + (1 - smoothing) * prior; mutants of
+        those operators shift the estimates.
+        """
+        X = pd.DataFrame({'cat': ['a', 'b', 'c', 'd', 'e'] * 4})
+        y = pd.Series(
+            [1.5, 2.0, 1.0, 3.0, 2.5, 1.0, 0.5, 2.0, 3.5, 3.0,
+             2.0, 1.0, 0.5, 1.0, 2.5, 3.0, 3.5, 2.0, 1.5, 2.5]
+        )
+        out = encoders.JamesSteinEncoder(model='beta').fit_transform(X, y)
+        expected = [1.95833333, 1.9375, 1.875, 2.02083333, 2.08333333]
+        np.testing.assert_allclose(out['cat'], np.tile(expected, 4), atol=1e-6)
+
+    def test_binary_model_fits_do_not_share_state(self):
+        """A binary fit is not affected by another binary fit running meanwhile.
+
+        Simulates a second fit (e.g. in another thread) finishing between the
+        sigma optimization and its use. The estimated mean log-odds ratio used
+        to be stored in a module-level global, so the second fit overwrote it.
+        """
+        X = pd.DataFrame({'cat': ['a', 'b', 'c', 'd', 'e'] * 4})
+        y = pd.Series([0, 1, 0, 1, 1, 0, 0, 1, 0, 1, 1, 1, 0, 0, 1, 0, 1, 1, 1, 1])
+        X_other = pd.DataFrame({'cat': ['a', 'b', 'c', 'd'] * 5})
+        y_other = pd.Series([1, 1, 1, 0] * 5)
+        expected = encoders.JamesSteinEncoder(model='binary').fit_transform(X, y)
+
+        brentq = scipy.optimize.brentq
+
+        def solve_then_fit_other(*args, **kwargs):
+            result = brentq(*args, **kwargs)
+            with patch.object(scipy.optimize, 'brentq', brentq):
+                encoders.JamesSteinEncoder(model='binary').fit(X_other, y_other)
+            return result
+
+        with patch.object(scipy.optimize, 'brentq', solve_then_fit_other):
+            out = encoders.JamesSteinEncoder(model='binary').fit_transform(X, y)
+        pd.testing.assert_frame_equal(out, expected)
+
+    def test_binary_model_finds_spread_between_categories(self):
+        """The between-category spread is found for any number of categories.
+
+        The search for sigma could stop at its starting point near zero. The
+        encoding then kept about 2 % of the spread of the log-odds ratios.
+        """
+        n = 20
+        for k in (10, 50, 100, 200):
+            with self.subTest(categories=k):
+                positives = np.linspace(2, 18, k).round().astype(int)
+                X = pd.DataFrame({'cat': np.repeat(np.arange(k), n)})
+                y = pd.Series((np.tile(np.arange(n), k) < np.repeat(positives, n)).astype(int))
+                encoder = encoders.JamesSteinEncoder(cols=['cat'], model='binary')
+                encoded = encoder.fit_transform(X, y)['cat'].to_numpy()[::n]
+
+                rest = y.sum() - positives
+                rest_count = n * (k - 1)
+                log_odds_ratio = np.log(
+                    (positives + 0.5)
+                    * (rest_count - rest + 0.5)
+                    / ((n - positives + 0.5) * (rest + 0.5))
+                )
+                kept = encoded.std() / log_odds_ratio.std()
+                self.assertGreater(kept, 0.7)
+                self.assertLess(kept, 0.85)
+
+    def test_binary_model_shrinks_noise(self):
+        """Differences no larger than the sampling noise are almost removed."""
+        X = pd.DataFrame({'cat': np.repeat(np.arange(50), 20)})
+        positives = np.tile([9, 10, 11, 10, 10], 10)
+        y = pd.Series((np.tile(np.arange(20), 50) < np.repeat(positives, 20)).astype(int))
+        out = encoders.JamesSteinEncoder(cols=['cat'], model='binary').fit_transform(X, y)
+        self.assertLess(out['cat'].abs().max(), 0.02)

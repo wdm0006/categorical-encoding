@@ -30,15 +30,22 @@ Usage
 
 install as:
 
-.. code-block:: python
+.. code-block:: shell
 
     pip install category_encoders
 
 or
 
-.. code-block:: python
+.. code-block:: shell
 
     conda install -c conda-forge category_encoders
+
+``GLMMEncoder`` additionally requires ``statsmodels``. For pip installations, enable
+the ``glmm`` extra:
+
+.. code-block:: shell
+
+    pip install 'category_encoders[glmm]'
 
 
 To use:
@@ -52,6 +59,7 @@ To use:
     encoder = ce.BinaryEncoder(cols=[...])
     encoder = ce.CatBoostEncoder(cols=[...])
     encoder = ce.CountEncoder(cols=[...])
+    encoder = ce.CountTargetEncoder(cols=[...])
     encoder = ce.GLMMEncoder(cols=[...])
     encoder = ce.GrayEncoder(cols=[...])
     encoder = ce.HashingEncoder(cols=[...])
@@ -59,12 +67,14 @@ To use:
     encoder = ce.JamesSteinEncoder(cols=[...])
     encoder = ce.LeaveOneOutEncoder(cols=[...])
     encoder = ce.MEstimateEncoder(cols=[...])
+    encoder = ce.MultiHotEncoder(cols=[...])
     encoder = ce.OneHotEncoder(cols=[...])
     encoder = ce.OrdinalEncoder(cols=[...])
     encoder = ce.PolynomialEncoder(cols=[...])
     encoder = ce.QuantileEncoder(cols=[...])
     encoder = ce.RankHotEncoder(cols=[...])
     encoder = ce.SumEncoder(cols=[...])
+    encoder = ce.SummaryEncoder(cols=[...])
     encoder = ce.TargetEncoder(cols=[...])
     encoder = ce.WOEEncoder(cols=[...])
 
@@ -72,7 +82,8 @@ To use:
     X_cleaned = encoder.transform(X_dirty)
 
 All of these are fully compatible sklearn transformers, so they can be used in pipelines or in your existing scripts. If
-the cols parameter isn't passed, every non-numeric column will be converted. See below for detailed documentation
+the cols parameter isn't passed, every non-numeric column will be converted. See below for detailed documentation.
+The ways in which this library's conventions differ from scikit-learn's are described in :doc:`conventions_vs_sklearn`.
 
 Known issues:
 -------------
@@ -106,7 +117,10 @@ Contents:
    basen
    binary
    catboost
+   clone_contract
+   conventions_vs_sklearn
    count
+   count_target
    glmm
    gray
    hashing
@@ -114,6 +128,7 @@ Contents:
    jamesstein
    leaveoneout
    mestimate
+   multihot
    onehot
    ordinal
    polynomial

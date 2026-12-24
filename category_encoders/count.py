@@ -22,6 +22,10 @@ class CountEncoder( util.UnsupervisedTransformerMixin,util.BaseEncoder):
     _VALID_HANDLE_MISSING = None
     _VALID_HANDLE_UNKNOWN = None
 
+    # CountEncoder implements min_group_size itself (per-column dicts, with the
+    # threshold tied to `normalize`); it opts out of the base-level lumping hooks.
+    _min_group_hooks_enabled = False
+
     def __init__(
         self,
         verbose=0,
@@ -58,8 +62,8 @@ class CountEncoder( util.UnsupervisedTransformerMixin,util.BaseEncoder):
             fit time.
         handle_unknown: str, int or dict of {column : option, ...}.
             how to handle unknown labels at transform time. Options are 'error'
-            'return_nan', 'value' and int. Defaults to None which uses nan behaviour
-            specified at fit time. Passing an int will fill with this int value.
+            'return_nan', 'value' and int. Default 'value', which fills unknown
+            labels with 0. Passing an int will fill with this int value.
         normalize: bool or dict of {column : bool, ...}.
             whether to normalize the counts to the range (0, 1). See Pandas `value_counts`
             for more details.
@@ -73,7 +77,9 @@ class CountEncoder( util.UnsupervisedTransformerMixin,util.BaseEncoder):
         min_group_name: None, str or dict of {column : option, ...}.
             Set the name of the combined minimum groups when the defaults become
             too long. Default None. In this case the category names will be joined
-            alphabetically with a `_` delimiter.
+            alphabetically with a `_` delimiter and suffixed with `#` as needed
+            to keep the name distinct from retained categories. A supplied name
+            matching a retained category raises `ValueError`.
             Note: The default name can be long and may keep changing, for example,
             in cross-validation.
         combine_min_nan_groups: bool or dict of {column : bool, ...}.
@@ -146,6 +152,7 @@ class CountEncoder( util.UnsupervisedTransformerMixin,util.BaseEncoder):
         self._handle_missing = {}
 
     def _fit(self, X, y=None, **kwargs):
+        self._min_group_categories = {}
         self.ordinal_encoder = OrdinalEncoder(
             verbose=self.verbose, cols=self.cols, handle_unknown='value', handle_missing='value'
         )
@@ -158,30 +165,24 @@ class CountEncoder( util.UnsupervisedTransformerMixin,util.BaseEncoder):
 
     def _transform(self, X):
         for col in self.cols:
-            # Treat None as np.nan
-            X[col] = pd.Series(
-                [el if el is not None else np.nan for el in X[col]], index=X[col].index
-            )
-            if self.handle_missing == 'value':
-                if not util.is_category(X[col].dtype):
-                    X[col] = X[col].fillna(np.nan)
+            # Inferring a dtype from integers and missing values can round labels above 2**53.
+            labels = self._lump_column(X[col], self._min_group_categories.get(col))
 
-            if self._min_group_size is not None:
-                if col in self._min_group_categories.keys():
-                    X[col] = X[col].map(self._min_group_categories[col]).fillna(X[col])
+            # NaN produced by handle_missing='return_nan' is not an unknown label
+            missing = labels.isna()
+            unknown = util.get_unknown_categories_mask(labels, self.mapping[col].index)
+            X[col] = labels.map(self.mapping[col])
+            if self._handle_missing[col] != 'return_nan':
+                # missing values are only unknown when the fitted map has no NaN key
+                unknown = unknown | (missing & X[col].isna())
 
-            X[col] = X[col].astype(object).map(self.mapping[col])
             if isinstance(self._handle_unknown[col], (int, np.integer)):
                 X[col] = X[col].fillna(self._handle_unknown[col])
 
-            elif (
-                self._handle_unknown[col] == 'value'
-                and X[col].isna().any()
-                and self._handle_missing[col] != 'return_nan'
-            ):
-                X[col] = X[col].replace(np.nan, 0)
+            elif self._handle_unknown[col] == 'value' and unknown.any():
+                X[col] = X[col].mask(unknown, 0)
 
-            elif self._handle_unknown[col] == 'error' and X[col].isna().any():
+            elif self._handle_unknown[col] == 'error' and unknown.any():
                 raise ValueError(f'Missing data found in column {col} at transform time.')
         return X
 
@@ -199,15 +200,17 @@ class CountEncoder( util.UnsupervisedTransformerMixin,util.BaseEncoder):
             ordinal_encoding = [
                 m['mapping'] for m in self.ordinal_encoder.mapping if m['col'] == col
             ][0]
-            reversed_ordinal_enc = {v: k for k, v in ordinal_encoding.to_dict().items()}
-            mapping_values.index = mapping_values.index.map(reversed_ordinal_enc)
-            self.mapping[col] = mapping_values
-
             if self._handle_missing[col] == 'return_nan':
-                self.mapping[col][np.nan] = np.nan
+                # Add the missing entry while the index still holds ordinal codes.
+                # Appending NaN to the decoded index can coerce large labels to float64.
+                mapping_values.loc[ordinal_encoding.loc[np.nan]] = np.nan
 
-            # elif self._handle_missing[col] == 'value':
-            # test_count.py failing     self.mapping[col].loc[-2] = 0
+            reversed_ordinal_enc = {v: k for k, v in ordinal_encoding.to_dict().items()}
+            # build an object index so that int labels are not cast to float64 (lossy above 2**53)
+            mapping_values.index = pd.Index(
+                [reversed_ordinal_enc.get(k, np.nan) for k in mapping_values.index], dtype=object
+            )
+            self.mapping[col] = mapping_values
 
         if any(val is not None for val in self._min_group_size.values()):
             self.combine_min_categories(X)
@@ -220,39 +223,14 @@ class CountEncoder( util.UnsupervisedTransformerMixin,util.BaseEncoder):
             elif not self._normalize[col] and isinstance(self._min_group_size[col], float):
                 self._min_group_size[col] = self._min_group_size[col] * X.shape[0]
 
-            if self._combine_min_nan_groups[col] is True:
-                min_groups_idx = mapper < self._min_group_size[col]
-            elif self._combine_min_nan_groups[col] == 'force':
-                min_groups_idx = (mapper < self._min_group_size[col]) | (mapper.index.isna())
-            else:
-                min_groups_idx = (mapper < self._min_group_size[col]) & (~mapper.index.isna())
-
-            min_groups_sum = mapper.loc[min_groups_idx].sum()
-
-            if (
-                min_groups_sum > 0
-                and min_groups_idx.sum() > 1
-                and not min_groups_idx.loc[~min_groups_idx.index.isna()].all()
-            ):
-                if isinstance(self._min_group_name[col], str):
-                    min_group_mapper_name = self._min_group_name[col]
-                else:
-                    min_group_mapper_name = '_'.join(
-                        [
-                            str(idx)
-                            for idx in mapper.loc[min_groups_idx].index.astype(str).sort_values()
-                        ]
-                    )
-
-                self._min_group_categories[col] = dict.fromkeys(
-                    mapper.loc[min_groups_idx].index.tolist(), min_group_mapper_name
-                )
-
-                if not min_groups_idx.all():
-                    mapper = mapper.loc[~min_groups_idx]
-                    mapper[min_group_mapper_name] = min_groups_sum
-
-                self.mapping[col] = mapper
+            self.mapping[col], lumping_map = util.build_min_group_map(
+                mapper,
+                self._min_group_size[col],
+                self._min_group_name[col],
+                self._combine_min_nan_groups[col],
+            )
+            if lumping_map:
+                self._min_group_categories[col] = lumping_map
 
     def _check_set_create_attrs(self):
         """Check attributes setting that don't play nicely `self.cols`."""

@@ -9,6 +9,8 @@ import numpy as np
 import pandas as pd
 from numpy.testing import assert_array_equal
 from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
+from sklearn.pipeline import Pipeline
 from sklearn.utils.estimator_checks import (
     check_n_features_in,
     check_transformer_general,
@@ -534,9 +536,9 @@ class TestEncoders(TestCase):
 
     def test_unique_column_is_not_predictive(self):
         """Test that the unique column is not predictive of the label."""
-        # @ToDo not sure how useful this test is.
-        #  TargetEncoders set the value to the default if there is only
-        #  one category but they probably should not. See discussion in issue 327
+        # @ToDo TargetEncoder is not enrolled yet: its default smoothing
+        #  (min_samples_leaf=20, smoothing=10) leaves the unique-column output
+        #  variance (~0.0039) above the 0.001 threshold. See discussion in issue 327
         test_encoders = [
             'LeaveOneOutEncoder',
             'WOEEncoder',
@@ -544,6 +546,8 @@ class TestEncoders(TestCase):
             'JamesSteinEncoder',
             'CatBoostEncoder',
             'GLMMEncoder',
+            'QuantileEncoder',
+            'SummaryEncoder',
         ]
         for encoder_name in test_encoders:
             enc = getattr(encoders, encoder_name)()
@@ -704,17 +708,20 @@ class TestEncoders(TestCase):
     def test_error_messages(self):
         """Test if the error messages are meaningful.
 
-        Case 1: The count of features changes must be the same in training and scoring.
+        Case 1: scoring data must contain the encoded columns; extra columns are
+        passed through (GH #367).
         Case 2: supervised encoders must obtain 'y' of the same length as 'x' during training.
         """
         # Case 1
         data = pd.DataFrame(data={'x': ['A', 'B', 'C', 'A', 'B'], 'y': [1, 0, 1, 0, 1]})
-        data2 = pd.DataFrame(data={'x': ['C', 'A', 'B'], 'x2': ['C', 'A', 'B']})
+        data_extra = pd.DataFrame(data={'x': ['C', 'A', 'B'], 'x2': ['C', 'A', 'B']})
+        data_missing = pd.DataFrame(data={'z': ['C', 'A', 'B']})
         for encoder_name in encoders.__all__:
             with self.subTest(encoder_name=encoder_name):
                 enc = getattr(encoders, encoder_name)()
                 enc.fit(data.x, data.y)
-                self.assertRaises(ValueError, enc.transform, data2)
+                enc.transform(data_extra)
+                self.assertRaises(ValueError, enc.transform, data_missing)
 
         # Case 2
         x = ['A', 'B', 'C']
@@ -730,6 +737,140 @@ class TestEncoders(TestCase):
             with self.subTest(encoder_name=encoder_name):
                 enc.fit(x, y_good)
                 self.assertRaises(ValueError, enc.transform, x, y_bad)
+
+    def test_transform_reordered_dataframe_matches_fitted_order(self):
+        """A DataFrame with the fitted columns in another order encodes like the original.
+
+        The output follows the fitted column order, so it matches
+        get_feature_names_out and a numpy result keeps its columns in place.
+        """
+        X = pd.DataFrame(
+            {
+                'a': ['x', 'y', 'z', 'x', 'y', 'z'],
+                'b': ['p', 'q', 'p', 'q', 'p', 'q'],
+                'num': [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            }
+        )
+        y_local = pd.Series([1, 0, 1, 0, 1, 0])
+        reordered = X[['b', 'num', 'a']]
+        for encoder_name in encoders.__all__:
+            with self.subTest(encoder_name=encoder_name):
+                enc = getattr(encoders, encoder_name)(cols=['a', 'b']).fit(X, y_local)
+                expected = enc.transform(X)
+                obtained = enc.transform(reordered)
+                pd.testing.assert_frame_equal(obtained, expected)
+                self.assertEqual(list(obtained.columns), list(enc.get_feature_names_out()))
+
+    def test_transform_reordered_dataframe_with_passthrough_column(self):
+        """A reordered frame that also carries a pass-through column encodes like the original.
+
+        The fitted columns keep the fitted order and the pass-through column
+        follows them, so the output still starts with get_feature_names_out.
+        """
+        X = pd.DataFrame(
+            {
+                'a': ['x', 'y', 'z', 'x', 'y', 'z'],
+                'b': ['p', 'q', 'p', 'q', 'p', 'q'],
+                'num': [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            }
+        )
+        y_local = pd.Series([1, 0, 1, 0, 1, 0])
+        X_extra = X.assign(extra=[10, 20, 30, 40, 50, 60])
+        reordered = X_extra[['b', 'extra', 'num', 'a']]
+        for encoder_name in encoders.__all__:
+            with self.subTest(encoder_name=encoder_name):
+                enc = getattr(encoders, encoder_name)(cols=['a', 'b']).fit(X, y_local)
+                expected = enc.transform(X_extra)
+                obtained = enc.transform(reordered)
+                pd.testing.assert_frame_equal(obtained, expected)
+                names = list(enc.get_feature_names_out())
+                self.assertEqual(list(obtained.columns)[: len(names)], names)
+
+    def test_transform_ndarray_matches_dataframe_after_dataframe_fit(self):
+        """Fit on a DataFrame, then transform(ndarray) equals transform(DataFrame) (GH #406)."""
+        df = pd.DataFrame(
+            {
+                'str_col': ['a', 'b', 'c', 'a', 'b', 'c'],
+                'cat_col': pd.Categorical(['x', 'y', 'x', 'z', 'y', 'z']),
+                'num_col': [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            }
+        )
+        y_local = pd.Series([1, 0, 1, 0, 1, 0])
+        queries = pd.DataFrame(
+            {
+                'str_col': ['a', 'new', None],
+                'cat_col': ['x', 'new', None],
+                'num_col': [1.0, 2.0, 3.0],
+            }
+        )
+        for encoder_name in ('OneHotEncoder', 'OrdinalEncoder', 'BinaryEncoder', 'TargetEncoder'):
+            with self.subTest(encoder_name=encoder_name):
+                enc = getattr(encoders, encoder_name)()
+                enc.fit(df, y_local)
+                out_df = enc.transform(df)
+                out_arr = enc.transform(df.to_numpy())
+                self.assertEqual(list(out_df.columns), list(out_arr.columns))
+                np.testing.assert_array_equal(out_df.to_numpy(), out_arr.to_numpy())
+                for col in out_df.columns:
+                    if col != 'num_col':  # numeric pass-through keeps the array's own dtype
+                        self.assertEqual(out_df[col].dtype, out_arr[col].dtype)
+
+                pd.testing.assert_frame_equal(
+                    enc.transform(queries.to_numpy()), enc.transform(queries), check_dtype=False
+                )
+                self.assertEqual(list(enc.feature_dtypes_in_[1].categories), ['x', 'y', 'z'])
+
+    def test_transform_list_of_rows_after_dataframe_fit(self):
+        """List rows use the fitted names and categorical dtype just like a 2-D array."""
+        df = pd.DataFrame({'city': pd.Categorical(['a', 'b', 'a', 'b']), 'number': [1, 2, 3, 4]})
+        rows = [['a', 5], ['new', 6], [None, 7]]
+        for encoder in (encoders.OneHotEncoder, encoders.TargetEncoder, encoders.SummaryEncoder):
+            with self.subTest(encoder=encoder.__name__):
+                enc = encoder().fit(df, [0, 1, 0, 1])
+                pd.testing.assert_frame_equal(
+                    enc.transform(rows), enc.transform(pd.DataFrame(rows, columns=df.columns))
+                )
+                with self.assertRaisesRegex(ValueError, 'Unexpected input dimension 3, expected 2'):
+                    enc.transform([['a', 5, 6]])
+
+    def test_transform_list_of_rows_with_reversed_integer_names(self):
+        """Positional labels must not silently select the wrong column."""
+        df = pd.DataFrame({1: ['a', 'b', 'a'], 0: [1, 2, 3]})
+        enc = encoders.OrdinalEncoder(cols=[1]).fit(df)
+        pd.testing.assert_frame_equal(enc.transform(df.to_numpy().tolist()), enc.transform(df))
+
+    def test_transform_ndarray_preserves_unknown_categorical_error(self):
+        """Unseen categorical values must reach the fitted unknown policy for array input."""
+        encoder = encoders.OrdinalEncoder(handle_unknown='error').fit(
+            pd.DataFrame({'col': pd.Categorical(['a', 'b'])})
+        )
+        queries = pd.DataFrame({'col': ['new']})
+        for values in (queries, queries.to_numpy()):
+            with self.subTest(input_type=type(values).__name__):
+                with self.assertRaisesRegex(ValueError, 'Unexpected categories'):
+                    encoder.transform(values)
+
+    def test_pipeline_without_pandas_output_completes(self):
+        """A preprocessor -> encoder pipeline without set_output('pandas') completes (GH #406)."""
+        df = pd.DataFrame(
+            {
+                'str_col': ['a', 'b', 'c', 'a', 'b', 'c'],
+                'cat_col': pd.Categorical(['x', 'y', 'x', 'z', 'y', 'z']),
+                'num_col': [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            }
+        )
+        df.loc[0, 'str_col'] = np.nan  # the imputer then emits a plain ndarray downstream
+        y_local = pd.Series([1, 0, 1, 0, 1, 0])
+        for encoder_name in ('OneHotEncoder', 'OrdinalEncoder', 'BinaryEncoder', 'TargetEncoder'):
+            with self.subTest(encoder_name=encoder_name):
+                pipe = Pipeline(
+                    [
+                        ('impute', SimpleImputer(strategy='most_frequent')),
+                        ('encode', getattr(encoders, encoder_name)()),
+                    ]
+                )
+                out = pipe.fit_transform(df, y_local)
+                self.assertEqual(out.shape[0], df.shape[0])
 
     def test_drop_invariant(self):
         """Should drop invariant columns when drop_invariant=True."""
@@ -904,7 +1045,7 @@ class TestEncoders(TestCase):
         df = pd.DataFrame(
             {'hello': ['a', 'b', 'c'], 'world': [0, 1, 0]}, columns=pd.Index(['hello', 'world'])
         )
-        cols = df.select_dtypes(include='object').columns
+        cols = pd.Index(['hello'])
 
         for encoder_name in set(encoders.__all__) - {'HashingEncoder'}:
             with self.subTest(encoder_name=encoder_name):
@@ -1007,7 +1148,25 @@ class TestEncoders(TestCase):
             with self.subTest(encoder_name=encoder_name):
                 enc = getattr(encoders, encoder_name)(cols=['col1'])
                 out = enc.fit_transform(X, y)
-                self.assertTrue(out.col2[2] is None)
+                self.assertTrue(pd.isna(out.col2.iloc[2]))
+
+                # additional check for np.nan
+                X_nan = pd.DataFrame({
+                    'col1': ['A', 'B', np.nan],
+                    'col2': ['C', 'D', np.nan]
+                })
+                enc_nan = getattr(encoders, encoder_name)(cols=['col1'])
+                out_nan = enc_nan.fit_transform(X_nan, y)
+                self.assertTrue(pd.isna(out_nan.col2.iloc[2]))
+
+                # additional check for pd.NA
+                X_pdna = pd.DataFrame({
+                    'col1': ['A', 'B', pd.NA],
+                    'col2': ['C', 'D', pd.NA]
+                })
+                enc_pdna = getattr(encoders, encoder_name)(cols=['col1'])
+                out_pdna = enc_pdna.fit_transform(X_pdna, y)
+                self.assertTrue(pd.isna(out_pdna.col2.iloc[2]))
 
     def test_invalid_handle_missing_raises(self):
         opted_out = {'CountEncoder', 'HashingEncoder'}
